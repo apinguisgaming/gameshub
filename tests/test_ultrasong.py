@@ -231,7 +231,7 @@ class LibSyncTests(UltraSongTests):
             self.assertEqual(self.pc.post('/ultrasong/pc/lib/sign', json={'shas': [sha]}).status_code, 403)   # ohne PC-Key
             r = self.pc.post('/ultrasong/pc/lib/sign', json={'shas': [sha], 'manifest': 5}, headers=PC).get_json()
             self.assertIn(f'/b/lib/b/{sha}', r['urls'][sha])
-            self.assertIn('/b/lib/m/5.json.gz', r['manifest_url'])
+            self.assertIn('/b/lib/lib/5.json.z', r['manifest_url'])
             self.assertEqual(self.pc.post('/ultrasong/pc/lib/sign', json={'shas': ['../x']}, headers=PC).status_code, 400)
             info = {'version': 5, 'files': 3, 'bytes': 999, 'size': 120}
             self.assertEqual(self.pc.post('/ultrasong/pc/lib/publish', json=info, headers=PC).status_code, 200)
@@ -239,7 +239,14 @@ class LibSyncTests(UltraSongTests):
                                           headers=PC).status_code, 409)   # nie zurueck auf eine aeltere Liste
             m = self.user.get('/ultrasong/lib/manifest', headers=CLIENT).get_json()
             self.assertEqual((m['version'], m['files'], m['bytes']), (5, 3, 999))
-            self.assertIn('/b/lib/m/5.json.gz', m['url'])
+            self.assertIn('/b/lib/lib/5.json.z', m['url'])
+            # Spiel getrennt von der Sammlung
+            self.assertEqual(self.user.get('/ultrasong/lib/manifest?kind=game', headers=CLIENT).status_code, 404)
+            self.assertEqual(self.pc.post('/ultrasong/pc/lib/publish', json={**info, 'kind': 'game', 'version': 2},
+                                          headers=PC).status_code, 200)
+            g = self.user.get('/ultrasong/lib/manifest?kind=game', headers=CLIENT).get_json()
+            self.assertIn('/b/lib/game/2.json.z', g['url'])
+            self.assertEqual(self.user.get('/ultrasong/lib/manifest?kind=x', headers=CLIENT).status_code, 400)
             u = self.user.post('/ultrasong/lib/blobs', json={'shas': [sha]}, headers=CLIENT).get_json()['urls']
             self.assertIn(f'/b/lib/b/{sha}', u[sha])
             self.assertEqual(self.anon_post('/ultrasong/lib/blobs', {'shas': [sha]}), 302)   # ohne Login: zur Startseite
