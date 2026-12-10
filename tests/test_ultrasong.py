@@ -215,3 +215,39 @@ class B2Tests(UltraSongTests):
         finally:
             for k in env:
                 os.environ.pop(k, None)
+
+
+class LibSyncTests(UltraSongTests):
+    """Sammlungs-Abgleich: Upload-Links nur fuer den PC, Inhaltsliste + Download-Links fuer UltraStar."""
+    ENV = {'ULTRASONG_B2_BUCKET': 'b', 'ULTRASONG_B2_ENDPOINT': 's3.eu-central-003.backblazeb2.com',
+           'ULTRASONG_B2_KEY_ID': 'id', 'ULTRASONG_B2_KEY': 'secret'}
+
+    def test_lib_sync(self):
+        sha = 'a' * 64
+        self.assertEqual(self.pc.post('/ultrasong/pc/lib/sign', json={'shas': [sha]}, headers=PC).status_code, 404)
+        os.environ.update(self.ENV)
+        try:
+            self.assertEqual(self.user.get('/ultrasong/lib/manifest', headers=CLIENT).status_code, 404)  # noch nichts
+            self.assertEqual(self.pc.post('/ultrasong/pc/lib/sign', json={'shas': [sha]}).status_code, 403)   # ohne PC-Key
+            r = self.pc.post('/ultrasong/pc/lib/sign', json={'shas': [sha], 'manifest': 5}, headers=PC).get_json()
+            self.assertIn(f'/b/lib/b/{sha}', r['urls'][sha])
+            self.assertIn('/b/lib/m/5.json.gz', r['manifest_url'])
+            self.assertEqual(self.pc.post('/ultrasong/pc/lib/sign', json={'shas': ['../x']}, headers=PC).status_code, 400)
+            info = {'version': 5, 'files': 3, 'bytes': 999, 'size': 120}
+            self.assertEqual(self.pc.post('/ultrasong/pc/lib/publish', json=info, headers=PC).status_code, 200)
+            self.assertEqual(self.pc.post('/ultrasong/pc/lib/publish', json={**info, 'version': 4},
+                                          headers=PC).status_code, 409)   # nie zurueck auf eine aeltere Liste
+            m = self.user.get('/ultrasong/lib/manifest', headers=CLIENT).get_json()
+            self.assertEqual((m['version'], m['files'], m['bytes']), (5, 3, 999))
+            self.assertIn('/b/lib/m/5.json.gz', m['url'])
+            u = self.user.post('/ultrasong/lib/blobs', json={'shas': [sha]}, headers=CLIENT).get_json()['urls']
+            self.assertIn(f'/b/lib/b/{sha}', u[sha])
+            self.assertEqual(self.anon_post('/ultrasong/lib/blobs', {'shas': [sha]}), 302)   # ohne Login: zur Startseite
+            self.assertEqual(self.user.post('/ultrasong/lib/blobs', json={'shas': [sha] * 1001},
+                                            headers=CLIENT).status_code, 400)
+        finally:
+            for k in self.ENV:
+                os.environ.pop(k, None)
+
+    def anon_post(self, url, body):
+        return app.test_client().post(url, json=body).status_code

@@ -529,3 +529,72 @@ def pc_b2_done():
         _drop_upload(con, name)   # aeltere Fassung hier, falls vorhanden
         con.execute('INSERT INTO uploads (name, size, at, obj) VALUES (?, ?, ?, ?)', (name, size, time.time(), obj))
     return jsonify({'ok': True})
+
+
+# --- Sammlungs-Abgleich (PC -> B2 -> Laptop) -----------------------------------------------------------
+# Der Hub spiegelt die ganze Songsammlung nach B2: jede Datei liegt nach Inhalt unter lib/b/<sha256> (Umbenennen und
+# Verschieben kosten also keinen Upload), dazu eine Inhaltsliste lib/m/<version>.json.gz (Pfad -> [sha256, Groesse]).
+# Die Seite haelt nur die aktuelle Version fest und stellt kurz gueltige Links aus; die Daten laufen nie hierueber.
+# UltraStar auf dem Laptop holt die Inhaltsliste und laedt nur Dateien, die es noch nicht hat - auch wenn der PC aus ist.
+
+SHA = re.compile(r'[0-9a-f]{64}')
+LIB_MAX = 1000                     # Links je Anfrage
+
+
+def _shas(d) -> list:
+    shas = d.get('shas') if isinstance(d, dict) else None
+    if not isinstance(shas, list) or len(shas) > LIB_MAX or not all(isinstance(s, str) and SHA.fullmatch(s) for s in shas):
+        abort(400)
+    return shas
+
+
+@ultrasong_bp.route('/pc/lib/sign', methods=['POST'])
+@_pc
+def pc_lib_sign():
+    """Upload-Links fuer Dateien ({'shas': [...]}) und optional die Inhaltsliste ({'manifest': version})."""
+    if not _b2():
+        abort(404)
+    d = request.get_json(silent=True) or {}
+    out = {'urls': {s: _b2_url('PUT', f'lib/b/{s}') for s in _shas({'shas': d.get('shas', [])})}}
+    ver = d.get('manifest')
+    if ver is not None:
+        if not isinstance(ver, int) or ver <= 0:
+            abort(400)
+        out['manifest_url'] = _b2_url('PUT', f'lib/m/{ver}.json.gz')
+    return jsonify(out)
+
+
+@ultrasong_bp.route('/pc/lib/publish', methods=['POST'])
+@_pc
+def pc_lib_publish():
+    """Neue Inhaltsliste ist hochgeladen: ab jetzt gilt sie ({'version', 'files', 'bytes', 'size'})."""
+    d = request.get_json(silent=True) or {}
+    info = {k: d.get(k) for k in ('version', 'files', 'bytes', 'size')}
+    if not all(isinstance(v, int) and v >= 0 for v in info.values()) or not info['version']:
+        abort(400)
+    with _lock, _db() as con:
+        old = _get(con, 'lib')
+        if old and old.get('version', 0) > info['version']:
+            return jsonify({'message': 'aeltere Version'}), 409
+        _put(con, 'lib', {**info, 'at': time.time()})
+    return jsonify({'ok': True})
+
+
+@ultrasong_bp.route('/lib/manifest')
+@_member
+def lib_manifest():
+    """Aktuelle Inhaltsliste: Version, Zahlen und ein Download-Link (404, solange nichts gespiegelt ist)."""
+    with _db() as con:
+        info = _get(con, 'lib')
+    if not info or not _b2():
+        return jsonify({'message': 'Noch keine Sammlung gespiegelt'}), 404
+    return jsonify({**info, 'url': _b2_url('GET', f"lib/m/{info['version']}.json.gz")})
+
+
+@ultrasong_bp.route('/lib/blobs', methods=['POST'])
+@_member
+def lib_blobs():
+    """Download-Links fuer Dateien ({'shas': [...]}, hoechstens 1000 je Anfrage)."""
+    if not _b2():
+        abort(404)
+    return jsonify({'urls': {s: _b2_url('GET', f'lib/b/{s}') for s in _shas(request.get_json(silent=True) or {})}})
