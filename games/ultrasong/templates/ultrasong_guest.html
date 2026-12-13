@@ -2,74 +2,481 @@
 <html lang="de">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>UltraSong · Handy-Warteschlange</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>ULTRASTAR · PHONE QUEUE</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:ital,wght@0,400;0,600;0,700;0,800;1,700;1,800;1,900&display=swap" rel="stylesheet">
 <style>
-  :root { --bg:#0e1017; --card:#171a24; --line:#292e3f; --text:#f0f2f8; --muted:#959cb3; --accent:#ff4466; --ok:#22c55e; --bad:#ef4444; }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  .wrap { max-width:560px; margin:0 auto; padding:16px; display:grid; gap:14px; }
-  header { display:flex; justify-content:space-between; align-items:center; gap:10px; }
-  h1 { margin:0; font-size:20px; letter-spacing:.02em; }
-  .pill { font-size:12px; padding:4px 10px; border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--muted); display:inline-flex; align-items:center; gap:6px; }
-  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
-  .pill.on .dot { background:var(--ok); }
-  .box { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; display:grid; gap:10px; }
-  .closed { text-align:center; padding:32px 18px; }
-  .closed h2 { margin:0 0 8px; font-size:19px; }
-  .closed p { margin:0; color:var(--muted); }
-  form.search { display:flex; gap:8px; }
-  input[type=search], input[type=text], textarea { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:11px 12px; font:inherit; }
-  button { border:0; border-radius:10px; padding:11px 16px; font:inherit; font-weight:700; background:var(--accent); color:#fff; cursor:pointer; white-space:nowrap; }
-  button:disabled { opacity:.5; cursor:default; }
-  .hint { font-size:13px; color:var(--muted); min-height:18px; }
-  .card { background:var(--bg); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:grid; gap:8px; padding:10px; }
-  .card-top { display:flex; gap:10px; align-items:center; }
-  .card img { width:84px; height:48px; object-fit:cover; border-radius:6px; flex-shrink:0; background:#000; }
-  .vt { font-size:13px; color:var(--muted); }
-  .fields { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
-  .fields label { font-size:11px; color:var(--muted); display:grid; gap:2px; }
-  .fields input { padding:7px 9px; font-size:14px; }
-  .lyr { font-size:12px; color:var(--muted); }
-  .lyr.ok { color:var(--ok); }
-  .lyr.no { color:var(--bad); }
-  .job { display:flex; justify-content:space-between; gap:8px; padding:8px 0; border-bottom:1px solid var(--line); font-size:14px; }
-  .job:last-child { border-bottom:0; }
-  .job .s { font-size:12px; color:var(--muted); }
-  .hidden { display:none !important; }
-  .toast { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:#222636; border:1px solid var(--line); color:#fff; padding:10px 16px; border-radius:99px; font-size:14px; opacity:0; transition:.2s; pointer-events:none; }
-  .toast.show { opacity:1; }
+  :root {
+    --ink: #0b0d14;
+    --surface: rgba(20, 23, 35, 0.80);
+    --surface-2: rgba(14, 16, 26, 0.72);
+    --line: rgba(255, 255, 255, 0.10);
+    --line-strong: rgba(255, 255, 255, 0.18);
+    --text: #f3f5fc;
+    --muted: #8b92aa;
+    --accent: #8b5cf6;
+    --accent-glow: rgba(139, 92, 246, 0.38);
+    --select: #f4f6fc;
+    --select-ink: #0d1018;
+    --ok: #2ee57d;
+    --bad: #ff4f6d;
+    --skew: -9deg;
+    --unskew: 9deg;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { min-height: 100%; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(120% 55% at 50% -10%, rgba(139, 92, 246, 0.24), transparent 62%),
+      radial-gradient(80% 45% at 95% 10%, rgba(168, 85, 247, 0.12), transparent 60%),
+      linear-gradient(180deg, #0d0f18 0%, #090b11 100%);
+    background-attachment: fixed;
+    color: var(--text);
+    font: 15px/1.45 "Outfit", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  .wrap {
+    max-width: 580px;
+    margin: 0 auto;
+    padding: 18px 16px 36px;
+    display: grid;
+    gap: 16px;
+  }
+
+  /* Header im USDX-Stil */
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 2px 6px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .brand-bar {
+    width: 4px;
+    height: 30px;
+    background: var(--accent);
+    transform: skewX(var(--skew));
+    box-shadow: 0 0 14px var(--accent-glow);
+    flex-shrink: 0;
+  }
+  .brand-text { display: grid; gap: 1px; }
+  .brand-row { display: flex; align-items: center; gap: 8px; }
+  .brand h1 {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 900;
+    font-style: italic;
+    letter-spacing: 0.03em;
+    line-height: 1;
+    text-transform: uppercase;
+  }
+  .brand-tag {
+    display: inline-block;
+    background: var(--select);
+    color: var(--select-ink);
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    padding: 2px 7px;
+    transform: skewX(var(--skew));
+    text-transform: uppercase;
+  }
+  .brand-tag span { display: inline-block; transform: skewX(var(--unskew)); }
+  .crumb {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 11px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    transform: skewX(var(--skew));
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .status-pill > span { display: inline-flex; align-items: center; gap: 6px; transform: skewX(var(--unskew)); }
+  .dot {
+    width: 7px;
+    height: 7px;
+    background: var(--muted);
+    display: inline-block;
+  }
+  .status-pill.on {
+    border-color: rgba(46, 229, 125, 0.35);
+    color: var(--ok);
+  }
+  .status-pill.on .dot {
+    background: var(--ok);
+    box-shadow: 0 0 8px rgba(46, 229, 125, 0.7);
+  }
+
+  /* Frosted USDX-Panels */
+  .panel {
+    position: relative;
+    background: var(--surface);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--line);
+    padding: 16px;
+    display: grid;
+    gap: 12px;
+    box-shadow: 0 14px 38px rgba(0, 0, 0, 0.45);
+  }
+  .panel::before {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; top: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--accent), rgba(139, 92, 246, 0.15));
+  }
+
+  .caption {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .caption::before {
+    content: "";
+    width: 10px;
+    height: 2px;
+    background: var(--accent);
+    display: inline-block;
+  }
+
+  /* Geschlossen-Ansicht */
+  .closed {
+    text-align: center;
+    padding: 36px 20px;
+    justify-items: center;
+    gap: 10px;
+  }
+  .closed-badge {
+    display: inline-block;
+    padding: 5px 14px;
+    background: rgba(255, 79, 109, 0.14);
+    border: 1px solid rgba(255, 79, 109, 0.45);
+    color: var(--bad);
+    font-size: 11px;
+    font-weight: 800;
+    font-style: italic;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    transform: skewX(var(--skew));
+  }
+  .closed-badge span { display: inline-block; transform: skewX(var(--unskew)); }
+  .closed h2 {
+    margin: 4px 0 0;
+    font-size: 26px;
+    font-weight: 900;
+    font-style: italic;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .closed p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+    max-width: 340px;
+  }
+
+  /* Suchleiste */
+  form.search {
+    display: flex;
+    gap: 10px;
+    align-items: stretch;
+  }
+  .input-wrap {
+    flex: 1;
+    min-width: 0;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    transform: skewX(var(--skew));
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .input-wrap:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 18px var(--accent-glow);
+  }
+  .input-wrap input {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--text);
+    padding: 12px 14px;
+    font: 600 15px/1.3 "Outfit", sans-serif;
+    transform: skewX(var(--unskew));
+  }
+  .input-wrap input::placeholder { color: var(--muted); font-weight: 400; }
+
+  /* Schräge Buttons */
+  .btn {
+    border: 0;
+    padding: 11px 18px;
+    background: var(--select);
+    color: var(--select-ink);
+    font: 900 italic 14px/1 "Outfit", sans-serif;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    transform: skewX(var(--skew));
+    cursor: pointer;
+    transition: transform 0.12s, background 0.12s, box-shadow 0.12s, opacity 0.12s;
+    white-space: nowrap;
+  }
+  .btn > span { display: inline-block; transform: skewX(var(--unskew)); }
+  .btn:active:not(:disabled) { transform: skewX(var(--skew)) scale(0.97); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn.accent {
+    background: var(--accent);
+    color: #fff;
+    box-shadow: 0 0 18px var(--accent-glow);
+  }
+  .btn.done {
+    background: rgba(46, 229, 125, 0.16);
+    color: var(--ok);
+    border: 1px solid rgba(46, 229, 125, 0.4);
+    box-shadow: none;
+  }
+
+  .hint {
+    font-size: 13px;
+    color: var(--muted);
+    min-height: 18px;
+  }
+
+  /* Suchtreffer-Karten */
+  .results { display: grid; gap: 12px; }
+  .card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    padding: 12px;
+    display: grid;
+    gap: 10px;
+    position: relative;
+  }
+  .card-top {
+    display: flex;
+    gap: 11px;
+    align-items: center;
+  }
+  .thumb {
+    position: relative;
+    width: 92px;
+    height: 54px;
+    flex-shrink: 0;
+    overflow: hidden;
+    background: #000;
+    border: 1px solid var(--line);
+    transform: skewX(-5deg);
+  }
+  .thumb img {
+    width: 108%;
+    height: 100%;
+    object-fit: cover;
+    transform: skewX(5deg) translateX(-4%);
+    display: block;
+  }
+  .vt {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .fields label {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    display: grid;
+    gap: 4px;
+  }
+  .fields input, textarea {
+    width: 100%;
+    background: rgba(9, 11, 17, 0.85);
+    color: var(--text);
+    border: 1px solid var(--line);
+    padding: 8px 10px;
+    font: 600 14px/1.3 "Outfit", sans-serif;
+    outline: 0;
+  }
+  .fields input:focus, textarea:focus { border-color: var(--accent); }
+  textarea { min-height: 76px; resize: vertical; font-weight: 400; font-size: 13px; }
+
+  .card-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .lyr {
+    font-size: 12px;
+    font-weight: 700;
+    font-style: italic;
+    color: var(--muted);
+  }
+  .lyr.ok { color: var(--ok); }
+  .lyr.no { color: var(--bad); }
+
+  /* Live-Warteschlange im USDX Row-Stil */
+  .jobs { display: grid; gap: 8px; }
+  .job {
+    position: relative;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid var(--line);
+    padding: 10px 14px 10px 18px;
+    transform: skewX(var(--skew));
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .job::before {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 7px;
+    bottom: 7px;
+    width: 3px;
+    background: var(--muted);
+  }
+  .job.laeuft::before { background: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
+  .job.fertig::before { background: var(--ok); }
+  .job.fehler::before { background: var(--bad); }
+  .job-inner {
+    transform: skewX(var(--unskew));
+    min-width: 0;
+    flex: 1;
+  }
+  .job-title {
+    font-size: 15px;
+    font-weight: 800;
+    font-style: italic;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .job-state {
+    font-size: 11px;
+    font-weight: 700;
+    font-style: italic;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .job.laeuft .job-state { color: #b794ff; }
+  .job.fertig .job-state { color: var(--ok); }
+  .job.fehler .job-state { color: var(--bad); }
+
+  .hidden { display: none !important; }
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%) skewX(var(--skew));
+    background: var(--select);
+    color: var(--select-ink);
+    padding: 10px 18px;
+    font-size: 13px;
+    font-weight: 800;
+    font-style: italic;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    opacity: 0;
+    transition: opacity 0.2s;
+    pointer-events: none;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+    z-index: 20;
+  }
+  .toast span { display: inline-block; transform: skewX(var(--unskew)); }
+  .toast.show { opacity: 1; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>🎤 UltraSong</h1>
-    <div class="pill" id="pcPill"><span class="dot"></span><span id="pcText">Verbinde…</span></div>
+    <div class="brand">
+      <div class="brand-bar"></div>
+      <div class="brand-text">
+        <div class="brand-row">
+          <h1>UltraStar</h1>
+          <span class="brand-tag"><span>Phone</span></span>
+        </div>
+        <div class="crumb">Karaoke / Phone Queue</div>
+      </div>
+    </div>
+    <div class="status-pill" id="pcPill">
+      <span><i class="dot"></i><b id="pcText">Verbinde…</b></span>
+    </div>
   </header>
 
-  <section class="box closed {{ '' if not valid else 'hidden' }}" id="closedBox">
+  <section class="panel closed {{ '' if not valid else 'hidden' }}" id="closedBox">
+    <div class="closed-badge"><span>Code Closed</span></div>
     <h2>Zugang geschlossen</h2>
     <p>Dieser QR-Code ist ungültig oder wurde im Spiel geschlossen. Scanne im Spiel einen neuen QR-Code.</p>
   </section>
 
-  <div id="app" class="{{ 'hidden' if not valid else '' }}" style="display:grid;gap:14px;">
-    <section class="box">
+  <div id="app" class="{{ 'hidden' if not valid else '' }}" style="display:grid;gap:16px;">
+    <section class="panel">
+      <div class="caption">Song wünschen</div>
       <form id="searchForm" class="search">
-        <input id="q" type="search" autocomplete="off" placeholder="Song suchen oder YouTube-Link…">
-        <button type="submit" id="btnSearch">Suchen</button>
+        <div class="input-wrap">
+          <input id="q" type="search" autocomplete="off" placeholder="Song suchen oder YouTube-Link…">
+        </div>
+        <button type="submit" class="btn accent" id="btnSearch"><span>Suchen</span></button>
       </form>
-      <div class="hint" id="hint"></div>
-      <div id="results" style="display:grid;gap:10px;"></div>
+      <div class="hint" id="hint">Suche einen Song und pack ihn direkt in die Warteschlange.</div>
+      <div class="results" id="results"></div>
     </section>
 
-    <section class="box" id="queueBox">
-      <div style="font-weight:700;">Warteschlange</div>
-      <div id="jobs"><div class="hint">Noch keine Songs in der Warteschlange.</div></div>
+    <section class="panel" id="queueBox">
+      <div class="caption">Download Queue</div>
+      <div class="jobs" id="jobs"><div class="hint">Noch keine Songs in der Warteschlange.</div></div>
     </section>
   </div>
 </div>
-<div class="toast" id="toast"></div>
+
+<div class="toast" id="toast"><span id="toastTxt"></span></div>
+
 <script>
 (function () {
   const CODE = {{ code|tojson }};
@@ -81,22 +488,30 @@
   let closed = false;
 
   function toast(msg) {
-    const t = $("#toast"); t.textContent = msg; t.classList.add("show");
-    clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("show"), 3200);
+    $("#toastTxt").textContent = msg;
+    const t = $("#toast");
+    t.classList.add("show");
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => t.classList.remove("show"), 3200);
   }
+
   function lockOut() {
     if (closed) return;
     closed = true;
     $("#app").classList.add("hidden");
     $("#closedBox").classList.remove("hidden");
-    $("#pcText").textContent = "Geschlossen";
-    $("#pcPill").className = "pill";
+    $("#pcText").textContent = "Closed";
+    $("#pcPill").className = "status-pill";
   }
 
   async function api(path, body) {
     const headers = { "X-Guest-Code": CODE };
     const opts = { headers };
-    if (body !== undefined) { opts.method = "POST"; headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+    if (body !== undefined) {
+      opts.method = "POST";
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
     const r = await fetch("/ultrasong" + path, opts);
     const data = await r.json().catch(() => ({}));
     if (r.status === 401) { lockOut(); throw new Error(data.message || "Code geschlossen"); }
@@ -117,18 +532,28 @@
     throw new Error("PC antwortet nicht.");
   }
 
-  const STATUS = { wartet:"wartet", laeuft:"wird erstellt…", fertig:"fertig ✓ (lädt ins Spiel)", fehler:"Fehler", abgebrochen:"abgebrochen" };
+  const STATUS = {
+    wartet: "Waiting",
+    laeuft: "Building",
+    fertig: "Ready · lädt ins Spiel",
+    fehler: "Failed",
+    abgebrochen: "Cancelled"
+  };
+
   async function refresh() {
     if (closed) return;
     try {
       const st = await api("/api/state");
       const on = st.pc?.online;
-      $("#pcPill").className = "pill " + (on ? "on" : "");
-      $("#pcText").textContent = on ? "Bereit" : "PC aus";
+      $("#pcPill").className = "status-pill " + (on ? "on" : "");
+      $("#pcText").textContent = on ? "PC Online" : "PC Offline";
       const jobs = (st.jobs || []).slice().reverse();
       $("#jobs").innerHTML = jobs.length ? jobs.map(j => `
-        <div class="job">
-          <div><b>${esc(j.artist)} – ${esc(j.title)}</b><div class="s">${esc(STATUS[j.status] || j.status)}${j.stage && j.status === "laeuft" ? " (" + esc(j.stage) + ")" : ""}</div></div>
+        <div class="job ${esc(j.status)}">
+          <div class="job-inner">
+            <div class="job-title">${esc(j.artist)} – ${esc(j.title)}</div>
+            <div class="job-state">${esc(STATUS[j.status] || j.status)}${j.stage && j.status === "laeuft" ? " · " + esc(j.stage) : ""}</div>
+          </div>
         </div>`).join("") : `<div class="hint">Noch keine Songs in der Warteschlange.</div>`;
     } catch (e) {}
     if (!closed) setTimeout(refresh, 2500);
@@ -140,24 +565,26 @@
     const q = $("#q").value.trim();
     if (!q) return;
     $("#btnSearch").disabled = true;
-    $("#hint").textContent = "Suche…";
+    $("#hint").textContent = "Suche läuft…";
     $("#results").innerHTML = "";
     try {
       results = (await order("search", { q })).slice(0, 6);
-      $("#hint").textContent = results.length ? "Song auswählen und in die Warteschlange legen:" : "Keine Treffer.";
+      $("#hint").textContent = results.length ? "Song auswählen und in die Warteschlange legen:" : "Keine Treffer gefunden.";
       $("#results").innerHTML = results.map((r, i) => `
         <div class="card" data-i="${i}">
           <div class="card-top">
-            <img src="${esc(r.thumb)}" alt="">
+            <div class="thumb"><img src="${esc(r.thumb)}" alt=""></div>
             <div class="vt">${esc(r.title)}</div>
           </div>
           <div class="fields">
             <label>Künstler<input type="text" class="f-artist" value="${esc(r.artist)}"></label>
             <label>Titel<input type="text" class="f-title" value="${esc(r.song_title)}"></label>
           </div>
-          <div class="lyr">Songtext wird geprüft…</div>
           <textarea class="f-lyrics hidden" placeholder="Kein Songtext gefunden – optional hier einfügen"></textarea>
-          <button class="b-make">In Warteschlange</button>
+          <div class="card-foot">
+            <div class="lyr">Songtext wird geprüft…</div>
+            <button type="button" class="btn b-make"><span>+ Queue</span></button>
+          </div>
         </div>`).join("");
       for (let i = 0; i < results.length && !closed; i++) checkLyrics(i);
     } catch (err) { $("#hint").textContent = err.message; }
@@ -168,11 +595,15 @@
     const r = results[i], c = $(`.card[data-i="${i}"]`);
     if (!c) return;
     try {
-      const res = await order("lyrics", { artist: $(".f-artist", c).value, title: $(".f-title", c).value, duration: r.duration || 0 });
+      const res = await order("lyrics", {
+        artist: $(".f-artist", c).value,
+        title: $(".f-title", c).value,
+        duration: r.duration || 0
+      });
       r.lyrics = res;
       const el = $(".lyr", c);
       el.className = "lyr " + (res.found ? "ok" : "no");
-      el.textContent = res.found ? `✓ Songtext gefunden (${res.lines} Zeilen)` : "✗ Kein Songtext gefunden";
+      el.textContent = res.found ? `✓ Lyrics OK (${res.lines} Zeilen)` : "✗ Keine Lyrics gefunden";
       $(".f-lyrics", c).classList.toggle("hidden", !!res.found);
     } catch (e) {}
   }
@@ -183,15 +614,18 @@
     const c = btn.closest(".card"), i = +c.dataset.i, r = results[i];
     const artist = $(".f-artist", c).value.trim(), title = $(".f-title", c).value.trim();
     const lyrics = $(".f-lyrics", c).value.trim();
-    if (!artist || !title) return toast("Bitte Künstler und Titel ausfüllen.");
-    btn.disabled = true; btn.textContent = "Wird eingereiht…";
+    if (!artist || !title) return toast("Künstler & Titel ausfüllen");
+    btn.disabled = true;
+    $("span", btn).textContent = "Wird eingereiht…";
     try {
       await order("create", { id: r.id, artist, title, duration: r.duration || 0, lyrics: lyrics || null });
-      btn.textContent = "In Warteschlange ✓";
-      toast(`${artist} – ${title} eingereiht!`);
+      btn.classList.add("done");
+      $("span", btn).textContent = "In Queue ✓";
+      toast(`${artist} – ${title} eingereiht`);
       refresh();
     } catch (err) {
-      btn.disabled = false; btn.textContent = "In Warteschlange";
+      btn.disabled = false;
+      $("span", btn).textContent = "+ Queue";
       toast(err.message);
     }
   });
