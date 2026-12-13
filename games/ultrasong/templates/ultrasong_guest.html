@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>UltraSong · Handy-Warteschlange</title>
+<style>
+  :root { --bg:#0e1017; --card:#171a24; --line:#292e3f; --text:#f0f2f8; --muted:#959cb3; --accent:#ff4466; --ok:#22c55e; --bad:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width:560px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+  header { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+  h1 { margin:0; font-size:20px; letter-spacing:.02em; }
+  .pill { font-size:12px; padding:4px 10px; border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--muted); display:inline-flex; align-items:center; gap:6px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
+  .pill.on .dot { background:var(--ok); }
+  .box { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; display:grid; gap:10px; }
+  .closed { text-align:center; padding:32px 18px; }
+  .closed h2 { margin:0 0 8px; font-size:19px; }
+  .closed p { margin:0; color:var(--muted); }
+  form.search { display:flex; gap:8px; }
+  input[type=search], input[type=text], textarea { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:11px 12px; font:inherit; }
+  button { border:0; border-radius:10px; padding:11px 16px; font:inherit; font-weight:700; background:var(--accent); color:#fff; cursor:pointer; white-space:nowrap; }
+  button:disabled { opacity:.5; cursor:default; }
+  .hint { font-size:13px; color:var(--muted); min-height:18px; }
+  .card { background:var(--bg); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:grid; gap:8px; padding:10px; }
+  .card-top { display:flex; gap:10px; align-items:center; }
+  .card img { width:84px; height:48px; object-fit:cover; border-radius:6px; flex-shrink:0; background:#000; }
+  .vt { font-size:13px; color:var(--muted); }
+  .fields { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .fields label { font-size:11px; color:var(--muted); display:grid; gap:2px; }
+  .fields input { padding:7px 9px; font-size:14px; }
+  .lyr { font-size:12px; color:var(--muted); }
+  .lyr.ok { color:var(--ok); }
+  .lyr.no { color:var(--bad); }
+  .job { display:flex; justify-content:space-between; gap:8px; padding:8px 0; border-bottom:1px solid var(--line); font-size:14px; }
+  .job:last-child { border-bottom:0; }
+  .job .s { font-size:12px; color:var(--muted); }
+  .hidden { display:none !important; }
+  .toast { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:#222636; border:1px solid var(--line); color:#fff; padding:10px 16px; border-radius:99px; font-size:14px; opacity:0; transition:.2s; pointer-events:none; }
+  .toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🎤 UltraSong</h1>
+    <div class="pill" id="pcPill"><span class="dot"></span><span id="pcText">Verbinde…</span></div>
+  </header>
+
+  <section class="box closed {{ '' if not valid else 'hidden' }}" id="closedBox">
+    <h2>Zugang geschlossen</h2>
+    <p>Dieser QR-Code ist ungültig oder wurde im Spiel geschlossen. Scanne im Spiel einen neuen QR-Code.</p>
+  </section>
+
+  <div id="app" class="{{ 'hidden' if not valid else '' }}" style="display:grid;gap:14px;">
+    <section class="box">
+      <form id="searchForm" class="search">
+        <input id="q" type="search" autocomplete="off" placeholder="Song suchen oder YouTube-Link…">
+        <button type="submit" id="btnSearch">Suchen</button>
+      </form>
+      <div class="hint" id="hint"></div>
+      <div id="results" style="display:grid;gap:10px;"></div>
+    </section>
+
+    <section class="box" id="queueBox">
+      <div style="font-weight:700;">Warteschlange</div>
+      <div id="jobs"><div class="hint">Noch keine Songs in der Warteschlange.</div></div>
+    </section>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(function () {
+  const CODE = {{ code|tojson }};
+  const VALID = {{ 'true' if valid else 'false' }};
+  if (!VALID) return;
+  const $ = (s, el = document) => el.querySelector(s);
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  let closed = false;
+
+  function toast(msg) {
+    const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+    clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("show"), 3200);
+  }
+  function lockOut() {
+    if (closed) return;
+    closed = true;
+    $("#app").classList.add("hidden");
+    $("#closedBox").classList.remove("hidden");
+    $("#pcText").textContent = "Geschlossen";
+    $("#pcPill").className = "pill";
+  }
+
+  async function api(path, body) {
+    const headers = { "X-Guest-Code": CODE };
+    const opts = { headers };
+    if (body !== undefined) { opts.method = "POST"; headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+    const r = await fetch("/ultrasong" + path, opts);
+    const data = await r.json().catch(() => ({}));
+    if (r.status === 401) { lockOut(); throw new Error(data.message || "Code geschlossen"); }
+    if (!r.ok) throw new Error(data.message || r.statusText);
+    return data;
+  }
+
+  async function order(kind, data, timeoutS = 60) {
+    const { id } = await api("/api/order", { kind, data });
+    const until = Date.now() + timeoutS * 1000;
+    let wait = 350;
+    while (Date.now() < until && !closed) {
+      await sleep(wait);
+      wait = Math.min(wait * 1.25, 1200);
+      const r = await api(`/api/order/${id}`);
+      if (r.done) { if (!r.ok) throw new Error(r.error || "Fehler am PC"); return r.data; }
+    }
+    throw new Error("PC antwortet nicht.");
+  }
+
+  const STATUS = { wartet:"wartet", laeuft:"wird erstellt…", fertig:"fertig ✓ (lädt ins Spiel)", fehler:"Fehler", abgebrochen:"abgebrochen" };
+  async function refresh() {
+    if (closed) return;
+    try {
+      const st = await api("/api/state");
+      const on = st.pc?.online;
+      $("#pcPill").className = "pill " + (on ? "on" : "");
+      $("#pcText").textContent = on ? "Bereit" : "PC aus";
+      const jobs = (st.jobs || []).slice().reverse();
+      $("#jobs").innerHTML = jobs.length ? jobs.map(j => `
+        <div class="job">
+          <div><b>${esc(j.artist)} – ${esc(j.title)}</b><div class="s">${esc(STATUS[j.status] || j.status)}${j.stage && j.status === "laeuft" ? " (" + esc(j.stage) + ")" : ""}</div></div>
+        </div>`).join("") : `<div class="hint">Noch keine Songs in der Warteschlange.</div>`;
+    } catch (e) {}
+    if (!closed) setTimeout(refresh, 2500);
+  }
+
+  let results = [];
+  $("#searchForm").addEventListener("submit", async e => {
+    e.preventDefault();
+    const q = $("#q").value.trim();
+    if (!q) return;
+    $("#btnSearch").disabled = true;
+    $("#hint").textContent = "Suche…";
+    $("#results").innerHTML = "";
+    try {
+      results = (await order("search", { q })).slice(0, 6);
+      $("#hint").textContent = results.length ? "Song auswählen und in die Warteschlange legen:" : "Keine Treffer.";
+      $("#results").innerHTML = results.map((r, i) => `
+        <div class="card" data-i="${i}">
+          <div class="card-top">
+            <img src="${esc(r.thumb)}" alt="">
+            <div class="vt">${esc(r.title)}</div>
+          </div>
+          <div class="fields">
+            <label>Künstler<input type="text" class="f-artist" value="${esc(r.artist)}"></label>
+            <label>Titel<input type="text" class="f-title" value="${esc(r.song_title)}"></label>
+          </div>
+          <div class="lyr">Songtext wird geprüft…</div>
+          <textarea class="f-lyrics hidden" placeholder="Kein Songtext gefunden – optional hier einfügen"></textarea>
+          <button class="b-make">In Warteschlange</button>
+        </div>`).join("");
+      for (let i = 0; i < results.length && !closed; i++) checkLyrics(i);
+    } catch (err) { $("#hint").textContent = err.message; }
+    finally { $("#btnSearch").disabled = false; }
+  });
+
+  async function checkLyrics(i) {
+    const r = results[i], c = $(`.card[data-i="${i}"]`);
+    if (!c) return;
+    try {
+      const res = await order("lyrics", { artist: $(".f-artist", c).value, title: $(".f-title", c).value, duration: r.duration || 0 });
+      r.lyrics = res;
+      const el = $(".lyr", c);
+      el.className = "lyr " + (res.found ? "ok" : "no");
+      el.textContent = res.found ? `✓ Songtext gefunden (${res.lines} Zeilen)` : "✗ Kein Songtext gefunden";
+      $(".f-lyrics", c).classList.toggle("hidden", !!res.found);
+    } catch (e) {}
+  }
+
+  $("#results").addEventListener("click", async e => {
+    const btn = e.target.closest(".b-make");
+    if (!btn) return;
+    const c = btn.closest(".card"), i = +c.dataset.i, r = results[i];
+    const artist = $(".f-artist", c).value.trim(), title = $(".f-title", c).value.trim();
+    const lyrics = $(".f-lyrics", c).value.trim();
+    if (!artist || !title) return toast("Bitte Künstler und Titel ausfüllen.");
+    btn.disabled = true; btn.textContent = "Wird eingereiht…";
+    try {
+      await order("create", { id: r.id, artist, title, duration: r.duration || 0, lyrics: lyrics || null });
+      btn.textContent = "In Warteschlange ✓";
+      toast(`${artist} – ${title} eingereiht!`);
+      refresh();
+    } catch (err) {
+      btn.disabled = false; btn.textContent = "In Warteschlange";
+      toast(err.message);
+    }
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>

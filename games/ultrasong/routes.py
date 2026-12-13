@@ -21,6 +21,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -29,7 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from flask import Blueprint, Response, abort, jsonify, redirect, request, send_file, stream_with_context
+from flask import Blueprint, Response, abort, jsonify, redirect, render_template, request, send_file, stream_with_context
 
 from apps.auth.decorators import get_current_user, is_admin
 from config import DATA_DIR
@@ -155,6 +156,8 @@ def _allowed_user() -> bool:
 
 
 CLIENT_USER = 'ultrastar'
+GUEST_USER = 'guest'
+GUEST_KINDS = ('search', 'lyrics', 'create')
 
 
 def _client() -> bool:
@@ -162,6 +165,25 @@ def _client() -> bool:
     key = os.environ.get('ULTRASONG_CLIENT_KEY', '')
     given = request.headers.get('X-Client-Key', '')
     return bool(key and given) and hmac.compare_digest(given.encode(), key.encode())
+
+
+def _guest_info(con) -> dict:
+    return _get(con, 'guest') or {}
+
+
+def _valid_guest_code(code: str) -> bool:
+    if not code or len(code) > 64:
+        return False
+    with _db() as con:
+        info = _guest_info(con)
+    active = str(info.get('code') or '')
+    return bool(active) and hmac.compare_digest(code.encode(), active.encode())
+
+
+def _guest() -> bool:
+    """Temporärer Gast-Code aus dem QR-Code im Spiel (Header X-Guest-Code)."""
+    given = (request.headers.get('X-Guest-Code') or '').strip()
+    return _valid_guest_code(given)
 
 
 def _member(f):
@@ -175,6 +197,32 @@ def _member(f):
         if not _allowed_user():
             return jsonify({'error': 'forbidden', 'message': 'Kein Zugriff auf UltraSong'}), 403
         return f(*a, **kw)
+    wrapped.__name__ = f.__name__
+    return wrapped
+
+
+def _member_or_guest(f):
+    def wrapped(*a, **kw):
+        if _client() or _guest():
+            return f(*a, **kw)
+        if request.headers.get('X-Guest-Code'):
+            return jsonify({'error': 'guest_closed', 'message': 'Code ungültig oder im Spiel geschlossen.'}), 401
+        if not get_current_user():
+            if '/api/' in request.path:
+                return jsonify({'error': 'unauthorized', 'message': 'Bitte einloggen'}), 401
+            return redirect(f'/?next={request.path}&login=1')
+        if not _allowed_user():
+            return jsonify({'error': 'forbidden', 'message': 'Kein Zugriff auf UltraSong'}), 403
+        return f(*a, **kw)
+    wrapped.__name__ = f.__name__
+    return wrapped
+
+
+def _client_or_admin(f):
+    def wrapped(*a, **kw):
+        if _client() or is_admin():
+            return f(*a, **kw)
+        return jsonify({'error': 'forbidden', 'message': 'Nur im Spiel oder für Admins'}), 403
     wrapped.__name__ = f.__name__
     return wrapped
 
@@ -224,16 +272,16 @@ def _validate(kind: str, d: dict) -> dict:
         names = d.get('names')
         if not isinstance(names, list) or not 1 <= len(names) <= 30 or not all(isinstance(n, str) and n for n in names):
             raise ValueError('names')
-        # compat: Originale (MP3/H.264) statt der kleinen Fassung (Opus/AV1) fuer aeltere UltraStar-Versionen
-        return {'names': names, 'compat': bool(d.get('compat'))}
+        return {'names': names}
     if kind == 'stop':
         return {}
     raise ValueError('kind')
 
 
 @ultrasong_bp.route('/api/state')
-@_member
+@_member_or_guest
 def state():
+    is_guest = _guest() and not _client()
     with _lock, _db() as con:
         _cleanup(con)
         pc = _pc_state(con)
@@ -242,11 +290,11 @@ def state():
         s['key'] = _file_key(s['name'])
         s['cover'] = int((FILES / (s['key'] + '.jpg')).is_file())
     return jsonify({'pc': {'online': pc['online'], 'since': pc['since']}, 'jobs': pc['jobs'], 'songs': songs,
-                    'admin': not _client() and is_admin()})
+                    'admin': (not _client() and not is_guest and is_admin()), 'guest': is_guest})
 
 
 @ultrasong_bp.route('/api/order', methods=['POST'])
-@_member
+@_member_or_guest
 def order():
     body = request.get_json(silent=True) or {}
     kind = body.get('kind')
@@ -254,9 +302,12 @@ def order():
         data = _validate(kind, body.get('data') or {})
     except (ValueError, TypeError):
         return jsonify({'message': 'Ungültige Bestellung'}), 400
+    is_guest = _guest() and not _client()
+    if is_guest and kind not in GUEST_KINDS:
+        return jsonify({'message': 'Mit Gast-Code nicht erlaubt.'}), 403
     if kind == 'stop' and (_client() or not is_admin()):
         return jsonify({'message': 'Nur Admins können den Spielabend beenden.'}), 403
-    user = CLIENT_USER if _client() else str((get_current_user() or {}).get('username', '?'))
+    user = CLIENT_USER if _client() else (GUEST_USER if is_guest else str((get_current_user() or {}).get('username', '?')))
     now = time.time()
     with _lock, _db() as con:
         if not _pc_state(con)['online']:
@@ -279,7 +330,7 @@ def order():
 
 
 @ultrasong_bp.route('/api/order/<int:oid>')
-@_member
+@_member_or_guest
 def order_result(oid: int):
     with _lock, _db() as con:
         _cleanup(con)
@@ -290,7 +341,7 @@ def order_result(oid: int):
 
 
 @ultrasong_bp.route('/api/orders')
-@_member
+@_member_or_guest
 def order_results():
     """Mehrere Bestellungen auf einmal (?ids=1,2,3): eine Anfrage statt einer pro Songtext-Check."""
     try:
@@ -609,3 +660,44 @@ def lib_blobs():
     if not _b2():
         abort(404)
     return jsonify({'urls': {s: _b2_url('GET', f'lib/b/{s}') for s in _shas(request.get_json(silent=True) or {})}})
+
+
+# --- Gast-Zugang per QR-Code aus UltraStar Deluxe ------------------------------------------------------
+
+def _guest_payload(info: dict) -> dict:
+    code = str(info.get('code') or '')
+    active = bool(code)
+    url = f"{request.url_root.rstrip('/')}/ultrasong/g/{code}" if active else ''
+    return {'active': active, 'code': code, 'url': url, 'created': info.get('created') if active else None}
+
+
+@ultrasong_bp.route('/api/guest/status')
+@_client_or_admin
+def guest_status():
+    with _lock, _db() as con:
+        return jsonify(_guest_payload(_guest_info(con)))
+
+
+@ultrasong_bp.route('/api/guest/open', methods=['POST'])
+@_client_or_admin
+def guest_open():
+    """Neuen Gast-Code erzeugen (ein alter Code wird dabei sofort ungueltig)."""
+    info = {'code': secrets.token_urlsafe(8), 'created': time.time()}
+    with _lock, _db() as con:
+        _put(con, 'guest', info)
+    return jsonify(_guest_payload(info))
+
+
+@ultrasong_bp.route('/api/guest/close', methods=['POST'])
+@_client_or_admin
+def guest_close():
+    """Aktiven Gast-Code sofort schliessen: alle verbundenen Handys verlieren sofort den Zugriff."""
+    with _lock, _db() as con:
+        con.execute("DELETE FROM kv WHERE k='guest'")
+    return jsonify(_guest_payload({}))
+
+
+@ultrasong_bp.route('/g/<code>')
+def guest_page(code: str):
+    """Handy-Bestellseite fuer Gaeste mit QR-Code; ohne gueltigen aktiven Code kein Zugriff."""
+    return render_template('ultrasong_guest.html', code=code, valid=_valid_guest_code(code))

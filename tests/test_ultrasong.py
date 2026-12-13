@@ -110,7 +110,7 @@ class UltraSongTests(unittest.TestCase):
         self.assertEqual(self.get(f"/ultrasong/dl/{song['key']}").status_code, 404)   # noch nicht hochgeladen
         self.assertEqual(self.post('/ultrasong/api/order', {'kind': 'fetch', 'data': {'names': ['X - Y']}}).status_code, 404)
         oid = self.post('/ultrasong/api/order', {'kind': 'fetch', 'data': {'names': [name]}}).get_json()['id']
-        self.assertEqual(self.sync()['commands'][0]['data'], {'names': [name], 'compat': False})
+        self.assertEqual(self.sync()['commands'][0]['data'], {'names': [name]})
         self.upload(name, data)
         self.sync(results=[{'id': oid, 'ok': True, 'data': {'ok': True}}])
         self.assertTrue(self.get(f'/ultrasong/api/order/{oid}').get_json()['ok'])
@@ -258,3 +258,53 @@ class LibSyncTests(UltraSongTests):
 
     def anon_post(self, url, body):
         return app.test_client().post(url, json=body).status_code
+
+
+
+class GuestCodeTests(UltraSongTests):
+    """QR-Code Gast-Zugang: nur mit aktivem Code erlaubt, im Spiel schliessbar und erneuerbar."""
+
+    def test_guest_lifecycle_and_permissions(self):
+        anon = app.test_client()
+        # Ohne Client-Key / Admin kein Oeffnen oder Schliessen
+        self.assertEqual(anon.post('/ultrasong/api/guest/open').status_code, 403)
+        self.assertEqual(anon.get('/ultrasong/api/guest/status').status_code, 403)
+
+        # Anfangs inaktiv
+        st = self.user.get('/ultrasong/api/guest/status', headers=CLIENT).get_json()
+        self.assertFalse(st['active'])
+
+        # Im Spiel neuen Code oeffnen
+        opened = self.user.post('/ultrasong/api/guest/open', headers=CLIENT).get_json()
+        self.assertTrue(opened['active'])
+        code1 = opened['code']
+        self.assertIn(f'/ultrasong/g/{code1}', opened['url'])
+
+        # Handy-Seite mit gueltigem Code ok, mit falschem Code geschlossen
+        self.assertEqual(anon.get(f'/ultrasong/g/{code1}').status_code, 200)
+        self.assertIn('Zugang geschlossen', anon.get('/ultrasong/g/FALSCH').get_data(as_text=True))
+
+        # PC online melden
+        self.pc.post('/ultrasong/pc/sync', json={'since': 1, 'jobs': [], 'songs': []}, headers=PC)
+
+        # Gast darf state + search/create, aber NICHT stop/fetch/lib
+        gh = {'X-Guest-Code': code1}
+        s = anon.get('/ultrasong/api/state', headers=gh)
+        self.assertEqual(s.status_code, 200)
+        self.assertTrue(s.get_json()['guest'])
+        self.assertFalse(s.get_json()['admin'])
+        self.assertEqual(anon.post('/ultrasong/api/order', json={'kind': 'search', 'data': {'q': 'Cro'}}, headers=gh).status_code, 200)
+        self.assertEqual(anon.post('/ultrasong/api/order', json={'kind': 'stop', 'data': {}}, headers=gh).status_code, 403)
+        self.assertEqual(anon.post('/ultrasong/api/order', json={'kind': 'fetch', 'data': {'names': ['A']}}, headers=gh).status_code, 403)
+        self.assertEqual(anon.get('/ultrasong/lib/manifest', headers=gh).status_code, 302)
+
+        # Neuen Code erstellen macht alten sofort ungueltig
+        code2 = self.user.post('/ultrasong/api/guest/open', headers=CLIENT).get_json()['code']
+        self.assertNotEqual(code1, code2)
+        self.assertEqual(anon.get('/ultrasong/api/state', headers={'X-Guest-Code': code1}).status_code, 401)
+        self.assertEqual(anon.get('/ultrasong/api/state', headers={'X-Guest-Code': code2}).status_code, 200)
+
+        # Code schliessen sperrt auch code2 sofort aus
+        closed = self.user.post('/ultrasong/api/guest/close', headers=CLIENT).get_json()
+        self.assertFalse(closed['active'])
+        self.assertEqual(anon.get('/ultrasong/api/state', headers={'X-Guest-Code': code2}).status_code, 401)
