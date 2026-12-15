@@ -257,6 +257,14 @@
     color: #fff;
     box-shadow: 0 0 18px var(--accent-glow);
   }
+  .btn.ghost {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+    border: 1px solid var(--line);
+    padding: 0 12px;
+    height: 36px;
+    font-size: 12px;
+  }
   .btn.done {
     background: rgba(46, 229, 125, 0.16);
     color: var(--ok);
@@ -344,6 +352,11 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
+  }
+  .card-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .lyr {
     font-size: 12px;
@@ -583,7 +596,10 @@
           <textarea class="f-lyrics hidden" placeholder="Kein Songtext gefunden – optional hier einfügen"></textarea>
           <div class="card-foot">
             <div class="lyr">Songtext wird geprüft…</div>
-            <button type="button" class="btn b-make"><span>+ Queue</span></button>
+            <div class="card-actions">
+              <button type="button" class="btn ghost b-recheck" title="Lyrics mit aktuellem Künstler/Titel neu suchen"><span>↻ Lyrics</span></button>
+              <button type="button" class="btn b-make"><span>+ Queue</span></button>
+            </div>
           </div>
         </div>`).join("");
       for (let i = 0; i < results.length && !closed; i++) checkLyrics(i);
@@ -591,24 +607,56 @@
     finally { $("#btnSearch").disabled = false; }
   });
 
+  const lyrReq = {};
   async function checkLyrics(i) {
     const r = results[i], c = $(`.card[data-i="${i}"]`);
     if (!c) return;
+    const artist = $(".f-artist", c).value.trim(), title = $(".f-title", c).value.trim();
+    const el = $(".lyr", c);
+    if (!artist || !title) {
+      el.className = "lyr no";
+      el.textContent = "Künstler & Titel eingeben";
+      return;
+    }
+    const seq = (lyrReq[i] = (lyrReq[i] || 0) + 1);
+    el.className = "lyr";
+    el.textContent = "Songtext wird geprüft…";
     try {
       const res = await order("lyrics", {
-        artist: $(".f-artist", c).value,
-        title: $(".f-title", c).value,
+        artist,
+        title,
         duration: r.duration || 0
       });
+      if (lyrReq[i] !== seq) return;
       r.lyrics = res;
-      const el = $(".lyr", c);
       el.className = "lyr " + (res.found ? "ok" : "no");
       el.textContent = res.found ? `✓ Lyrics OK (${res.lines} Zeilen)` : "✗ Keine Lyrics gefunden";
       $(".f-lyrics", c).classList.toggle("hidden", !!res.found);
-    } catch (e) {}
+    } catch (e) {
+      if (lyrReq[i] === seq) {
+        el.className = "lyr no";
+        el.textContent = "✗ Prüfung fehlgeschlagen";
+      }
+    }
   }
 
+  const lyrTimers = {};
+  $("#results").addEventListener("input", e => {
+    const inp = e.target.closest(".f-artist, .f-title");
+    if (!inp) return;
+    const c = inp.closest(".card"), i = +c.dataset.i;
+    clearTimeout(lyrTimers[i]);
+    lyrTimers[i] = setTimeout(() => checkLyrics(i), 650);
+  });
+
   $("#results").addEventListener("click", async e => {
+    const recheck = e.target.closest(".b-recheck");
+    if (recheck) {
+      const c = recheck.closest(".card"), i = +c.dataset.i;
+      clearTimeout(lyrTimers[i]);
+      checkLyrics(i);
+      return;
+    }
     const btn = e.target.closest(".b-make");
     if (!btn) return;
     const c = btn.closest(".card"), i = +c.dataset.i, r = results[i];
