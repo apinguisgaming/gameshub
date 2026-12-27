@@ -4,6 +4,8 @@ Separates all storage operations (orders, PC heartbeat/songs, covers, chunked ZI
 B2 upload metadata, library manifests, and guest codes) behind the UltraSongStore interface
 so alternative backends (e.g. in-memory + Firestore on Cloud Run) can be plugged in cleanly.
 """
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,7 +14,10 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None  # type: ignore[assignment]
 import threading
 import time
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
