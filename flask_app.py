@@ -2,7 +2,6 @@
 import logging
 import os
 from flask import Flask, render_template, session, request, jsonify, send_from_directory
-from jinja2 import ChoiceLoader, FileSystemLoader
 from config import SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER, GOOGLE_MAPS_API_KEY, get_pusher_client
 from storage import get_storage
 from apps.auth.routes import auth_bp
@@ -17,19 +16,6 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__, static_folder=None)
 app.secret_key = SECRET_KEY
 app.json.sort_keys = False
-
-# Configure unified Jinja template search across root templates/ and all games/*/templates/
-games_dir = os.path.join(app.root_path, 'games')
-game_template_dirs = [
-    os.path.join(games_dir, g, 'templates')
-    for g in os.listdir(games_dir)
-    if os.path.isdir(os.path.join(games_dir, g, 'templates'))
-] if os.path.isdir(games_dir) else []
-
-app.jinja_loader = ChoiceLoader([
-    FileSystemLoader(os.path.join(app.root_path, 'templates')),
-    FileSystemLoader(game_template_dirs),
-])
 
 # Run session cleanup on startup
 with app.app_context():
@@ -46,7 +32,7 @@ with app.app_context():
 # ==========================================
 @app.route('/static/<path:filename>', endpoint='static')
 def serve_static(filename: str):
-    """Serves static files from root static/ or colocated games/<id>/static/ packages."""
+    """Serves static files from root static/ or registered game packages."""
     static_root = os.path.join(app.root_path, 'static')
     root_file = os.path.join(static_root, filename)
     if os.path.isfile(root_file):
@@ -55,10 +41,9 @@ def serve_static(filename: str):
     parts = filename.split('/', 1)
     if len(parts) == 2:
         game_id, rel_path = parts
-        game_static = os.path.join(app.root_path, 'games', game_id, 'static')
-        game_file = os.path.join(game_static, rel_path)
-        if os.path.isfile(game_file):
-            return send_from_directory(game_static, rel_path)
+        root = app.extensions['game_roots'].get(game_id)
+        if root is not None:
+            return send_from_directory(root / 'static', rel_path)
 
     return send_from_directory(static_root, filename)
 
@@ -116,13 +101,14 @@ def authenticate_request():
 # ==========================================
 #       GLOBAL TEMPLATE CONTEXT
 # ==========================================
-def card_template_exists(game_id: str) -> bool:
-    """Checks if a handcrafted card template exists for the game."""
-    cards_dir = os.path.join(app.root_path, 'templates', 'cards')
-    if os.path.isfile(os.path.join(cards_dir, f"{game_id}.html")):
-        return True
-    game_card = os.path.join(app.root_path, 'games', game_id, 'templates', 'card.html')
-    return os.path.isfile(game_card)
+def card_template(game_id: str):
+    """Prefer a shared override, then this game's own card."""
+    if os.path.isfile(os.path.join(app.root_path, 'templates', 'cards', f'{game_id}.html')):
+        return f'cards/{game_id}.html'
+    root = app.extensions['game_roots'].get(game_id)
+    if root and (root / 'templates' / 'card.html').is_file():
+        return f'games/{game_id}/card.html'
+    return None
 
 @app.context_processor
 def inject_global_context():
@@ -137,7 +123,7 @@ def inject_global_context():
         'pusher_cluster': PUSHER_CLUSTER,
         'google_maps_key': GOOGLE_MAPS_API_KEY,
         'registered_games': [g for g in get_all_games() if g.show_on_portal],
-        'card_template_exists': card_template_exists,
+        'card_template': card_template,
         'active_game_manifest': active_manifest,
     }
 

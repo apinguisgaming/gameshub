@@ -4,10 +4,10 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from config import DATA_DIR
-from .base import BaseStorage
+from .base import BaseStorage, OptimisticLockError
 
 
 class SQLiteStorage(BaseStorage):
@@ -290,7 +290,8 @@ class SQLiteStorage(BaseStorage):
         host_user_id: Optional[int] = None,
         player_count: int = 0,
         status: str = 'lobby',
-        expected_version: Optional[int] = None
+        expected_version: Optional[int] = None,
+        stats: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         serialized = json.dumps(state)
         code = room_code.upper().strip()
@@ -308,7 +309,6 @@ class SQLiteStorage(BaseStorage):
                     WHERE game_id = ? AND room_code = ? AND version = ?
                 """, (serialized, host_user_id, player_count, status, game_id, code, expected_version))
                 if cur.rowcount == 0:
-                    from .base import OptimisticLockError
                     raise OptimisticLockError(f"Concurrent write collision detected for {game_id}/{code}")
             else:
                 conn.execute("""
@@ -323,17 +323,24 @@ class SQLiteStorage(BaseStorage):
                         version = COALESCE(game_lobbies.version, 1) + 1
                 """, (game_id, code, serialized, host_user_id, player_count, status))
 
+            if stats:
+                self._apply_stats(conn, stats)
+
     def load_lobby(self, game_id: str, room_code: str) -> Optional[Dict[str, Any]]:
+        snapshot = self.load_versioned_lobby(game_id, room_code)
+        return snapshot[0] if snapshot else None
+
+    def load_versioned_lobby(self, game_id: str, room_code: str) -> Optional[Tuple[Dict[str, Any], int]]:
         code = room_code.upper().strip()
         with self._get_conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT state_data FROM game_lobbies WHERE game_id = ? AND room_code = ?",
+                "SELECT state_data, version FROM game_lobbies WHERE game_id = ? AND room_code = ?",
                 (game_id, code)
             )
             row = cur.fetchone()
             if row and row['state_data']:
-                return json.loads(row['state_data'])
+                return json.loads(row['state_data']), row['version']
             return None
 
     def find_player_room(self, game_id: str, username: str) -> Optional[str]:
@@ -353,13 +360,15 @@ class SQLiteStorage(BaseStorage):
                     continue
         return None
 
-    def delete_lobby(self, game_id: str, room_code: str) -> None:
+    def delete_lobby(self, game_id: str, room_code: str, expected_version: Optional[int] = None) -> None:
         code = room_code.upper().strip()
         with self._get_conn() as conn:
-            conn.execute(
-                "DELETE FROM game_lobbies WHERE game_id = ? AND room_code = ?",
-                (game_id, code)
+            deleted = conn.execute(
+                "DELETE FROM game_lobbies WHERE game_id = ? AND room_code = ? AND (? IS NULL OR version = ?)",
+                (game_id, code, expected_version, expected_version)
             )
+            if expected_version is not None and not deleted.rowcount:
+                raise OptimisticLockError(f"Concurrent deletion conflict for {game_id}/{code}")
             conn.execute(
                 "DELETE FROM player_heartbeats WHERE game_id = ? AND room_code = ?",
                 (game_id, code)
@@ -461,40 +470,44 @@ class SQLiteStorage(BaseStorage):
             return
 
         with self._get_conn() as conn:
-            cur = conn.cursor()
-            for rec in records:
-                user_id = rec.get('user_id')
-                game_id = rec.get('game_id')
-                if not user_id or not game_id:
-                    continue
+            self._apply_stats(conn, records)
 
-                games_played_delta = rec.get('games_played', 0)
-                wins_delta = rec.get('wins', 0)
-                losses_delta = rec.get('losses', 0)
-                new_score = rec.get('high_score', None)
+    @staticmethod
+    def _apply_stats(conn, records):
+        cur = conn.cursor()
+        for rec in records:
+            user_id = rec.get('user_id')
+            game_id = rec.get('game_id')
+            if not user_id or not game_id:
+                continue
 
-                cur.execute(
-                    "SELECT high_score FROM game_stats WHERE user_id = ? AND game_id = ?",
-                    (user_id, game_id)
-                )
-                row = cur.fetchone()
-                if row:
-                    current_high = row['high_score']
-                    updated_high = max(current_high, new_score) if new_score is not None else current_high
-                    cur.execute("""
-                        UPDATE game_stats SET
-                            games_played = games_played + ?,
-                            wins = wins + ?,
-                            losses = losses + ?,
-                            high_score = ?
-                        WHERE user_id = ? AND game_id = ?
-                    """, (games_played_delta, wins_delta, losses_delta, updated_high, user_id, game_id))
-                else:
-                    initial_high = new_score if new_score is not None else 0
-                    cur.execute("""
-                        INSERT INTO game_stats (user_id, game_id, games_played, wins, losses, high_score)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                    """, (user_id, game_id, games_played_delta, wins_delta, losses_delta, initial_high))
+            games_played_delta = rec.get('games_played', 0)
+            wins_delta = rec.get('wins', 0)
+            losses_delta = rec.get('losses', 0)
+            new_score = rec.get('high_score', None)
+
+            cur.execute(
+                "SELECT high_score FROM game_stats WHERE user_id = ? AND game_id = ?",
+                (user_id, game_id)
+            )
+            row = cur.fetchone()
+            if row:
+                current_high = row['high_score']
+                updated_high = max(current_high, new_score) if new_score is not None else current_high
+                cur.execute("""
+                    UPDATE game_stats SET
+                        games_played = games_played + ?,
+                        wins = wins + ?,
+                        losses = losses + ?,
+                        high_score = ?
+                    WHERE user_id = ? AND game_id = ?
+                """, (games_played_delta, wins_delta, losses_delta, updated_high, user_id, game_id))
+            else:
+                initial_high = new_score if new_score is not None else 0
+                cur.execute("""
+                    INSERT INTO game_stats (user_id, game_id, games_played, wins, losses, high_score)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (user_id, game_id, games_played_delta, wins_delta, losses_delta, initial_high))
 
     def get_stats(self, user_id: int, game_id: str) -> Optional[Dict[str, Any]]:
         with self._get_conn() as conn:

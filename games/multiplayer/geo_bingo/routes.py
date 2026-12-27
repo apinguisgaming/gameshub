@@ -6,6 +6,7 @@ from config import get_pusher_client
 from storage import get_storage
 from apps.auth.decorators import login_required, get_current_user
 from engine.rooms import (
+    add_spectator,
     get_room_state,
     validate_room_capacity,
     validate_game_start,
@@ -41,11 +42,11 @@ def handle_geobingo_join(room_code: str, user: dict, data: dict):
     players = state.setdefault('players', [])
     if name not in players:
         if state.get('status') in ('playing', 'judging', 'finished'):
-            state.setdefault('spectators', []).append(name)
+            add_spectator(state, name)
         else:
             cap_error = validate_room_capacity(GAME_ID, len(players))
             if cap_error:
-                state.setdefault('spectators', []).append(name)
+                add_spectator(state, name)
             else:
                 players.append(name)
 

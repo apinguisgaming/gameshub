@@ -31,20 +31,31 @@
         <div class="subtitle">Wähle dein Spiel</div>
     </header>
 
-    <div class="grid">
-        {% for game in registered_games %}
-            {% if card_template_exists(game.id) %}
-                {% include "cards/" ~ game.id ~ ".html" %}
+    {% macro game_card(game) %}
+            {% set custom_card = card_template(game.id) %}
+            {% if custom_card %}
+                {% include custom_card %}
             {% else %}
                 <a href="{{ game.route_prefix }}/" class="card {{ game.card_class }}" {% if game.color %}style="border-color: {{ game.color }};"{% endif %}>
                     <div class="card-tag" {% if game.color %}style="background: {{ game.color }}; color: #fff;"{% endif %}>{{ game.tag }}</div>
-                    <h2>{{ game.title | safe }}</h2>
+                    <h3>{{ game.title | safe }}</h3>
                     <p>{{ game.subtitle }}</p>
                     <div class="card-arrow" {% if game.color %}style="color: {{ game.color }};"{% endif %}>➜</div>
                 </a>
             {% endif %}
-        {% endfor %}
-    </div>
+    {% endmacro %}
+
+    {% for key, label in [('multiplayer', 'Multiplayer'), ('singleplayer', 'Singleplayer'), ('tools', 'Musik & Tools')] %}
+        {% set section_games = registered_games | selectattr('display_section', 'equalto', key) | list %}
+        {% if section_games %}
+        <section aria-labelledby="heading-{{ key }}">
+            <h2 class="section-title" id="heading-{{ key }}">{{ label }}</h2>
+            <div class="grid">
+                {% for game in section_games %}{{ game_card(game) }}{% endfor %}
+            </div>
+        </section>
+        {% endif %}
+    {% endfor %}
 </div>
 
 <!-- Login / Register Modal -->

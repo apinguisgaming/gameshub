@@ -6,6 +6,7 @@ MANIFEST = GameManifest(
     subtitle='Der interaktive Pokédex & Typen-Guide.',
     tag='Pokedex',
     game_type='singleplayer',
+    portal_section='tools',
     route_prefix='/nexus-dex',
     template='nexus_dex.html',
     card_class='card-nexus-dex',

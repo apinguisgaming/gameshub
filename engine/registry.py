@@ -28,6 +28,13 @@ class GameManifest:
     min_players: int = 1                   # Minimum required players to start
     max_players: int = 10                  # Maximum room capacity
     default_settings: Dict[str, Any] = field(default_factory=dict)  # Standard game options
+    portal_section: Optional[str] = None  # Display override only, independent of routing
+
+    @property
+    def display_section(self) -> str:
+        if self.portal_section in ('multiplayer', 'singleplayer', 'tools'):
+            return self.portal_section
+        return 'multiplayer' if self.game_type == 'multiplayer' else 'singleplayer'
 
     def to_dict(self) -> Dict[str, Any]:
         """Serializes manifest to dictionary for JSON/template consumption."""

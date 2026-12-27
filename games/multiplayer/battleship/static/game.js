@@ -20,7 +20,6 @@
     let bsMp = null;
     let roomCode = null;
     let currentUser = null;
-    let pollInterval = null;
 
     // Placement State
     let placedFleet = []; // list of ships
@@ -368,59 +367,22 @@
         } else {
             showScreen('screen-entry');
             window.loadRoomList();
-            if (!roomListTimer) {
-                roomListTimer = setInterval(() => {
-                    const entryScreen = document.getElementById('screen-entry');
-                    if (entryScreen && entryScreen.classList.contains('active')) {
-                        window.loadRoomList(true);
-                    }
-                }, 3000);
-            }
+            if (roomListController) roomListController.start();
         }
     }
 
-    let roomListTimer = null;
+    const roomListController = window.GameLobby && window.GameLobby.createRoomListController
+        ? window.GameLobby.createRoomListController({
+            routePrefix: '/battleship',
+            container: '#room-list-container',
+            screen: '#screen-entry',
+            maxPlayers: 2,
+            intervalMs: 3000
+        })
+        : null;
 
     window.loadRoomList = function (silent) {
-        const container = document.getElementById('room-list-container');
-        if (!container) return;
-        if (!silent) {
-            container.innerHTML = '<div class="room-list-empty">Lade offene Räume...</div>';
-        }
-        fetch('/battleship/rooms', {
-            headers: { 'X-Auth-Token': window.GameHub.auth.getToken() }
-        })
-            .then(res => res.json())
-            .then(data => {
-                const rooms = data.rooms || [];
-                if (rooms.length === 0) {
-                    container.innerHTML = '<div class="room-list-empty">Keine offenen Räume.<br>Erstelle oben den ersten Raum!</div>';
-                    return;
-                }
-                let html = '';
-                rooms.forEach(r => {
-                    const isLobby = r.status === 'lobby';
-                    const statusClass = isLobby ? 'status-lobby' : 'status-playing';
-                    const statusText = isLobby ? 'LOBBY' : 'IN SPIEL';
-                    const btnText = (isLobby && (r.player_count || 1) < 2) ? 'BEITRETEN' : 'ZUSCHAUEN';
-                    html += `
-                        <div class="lobby-room-row">
-                            <div class="lobby-room-info">
-                                <div class="lobby-room-header">
-                                    <span class="lobby-room-code">${r.room_code}</span>
-                                    <span class="lobby-room-badge ${statusClass}">${statusText}</span>
-                                </div>
-                                <div class="lobby-room-meta">Host: <strong>${r.host_username || 'Host'}</strong> • ${r.player_count || 1}/2 Spieler</div>
-                            </div>
-                            <button type="button" class="btn-lobby-join" onclick="window.location.href='/battleship/${r.room_code}'">${btnText} ➜</button>
-                        </div>
-                    `;
-                });
-                container.innerHTML = html;
-            })
-            .catch(() => {
-                if (!silent) container.innerHTML = '<div class="room-list-empty" style="color:#e63946;">Fehler beim Laden der Räume.</div>';
-            });
+        if (roomListController) return roomListController.load(silent);
     };
 
     function initGridsDOM() {
@@ -484,22 +446,7 @@
                 return;
             }
 
-            bsMp.startHeartbeat(code, 15000);
-
-            bsMp.subscribe(code, (state) => {
-                renderState(state);
-            });
-
-            if (pollInterval) clearInterval(pollInterval);
-            pollInterval = setInterval(() => {
-                bsMp.getState(code).then(renderState).catch(() => { });
-            }, 3000);
-
-            if (res.state) {
-                renderState(res.state);
-            } else {
-                bsMp.getState(code).then(renderState);
-            }
+            bsMp.watchRoom(code, renderState);
         }).catch(() => {
             window.location.href = '/battleship';
         });
@@ -507,15 +454,18 @@
 
     window.copyRoomLink = function () {
         const url = window.location.href;
-        navigator.clipboard.writeText(url).then(() => {
-            showNotification('Raum-Link in die Zwischenablage kopiert! 📋', 'success');
-        }).catch(() => {
-            prompt('Kopiere diesen Link:', url);
-        });
+        if (window.GameLobby && typeof window.GameLobby.copyCode === 'function') {
+            window.GameLobby.copyCode(
+                url,
+                () => showNotification('Raum-Link in die Zwischenablage kopiert! 📋', 'success'),
+                () => prompt('Kopiere diesen Link:', url)
+            );
+            return;
+        }
+        prompt('Kopiere diesen Link:', url);
     };
 
     window.leaveRoom = function () {
-        if (pollInterval) clearInterval(pollInterval);
         if (bsMp && roomCode) {
             bsMp.leaveRoom(roomCode).finally(() => {
                 window.location.href = '/battleship';
@@ -527,7 +477,6 @@
 
     window.leaveRoomToHub = function (e) {
         if (e) e.preventDefault();
-        if (pollInterval) clearInterval(pollInterval);
         if (bsMp && roomCode) {
             bsMp.leaveRoom(roomCode).finally(() => {
                 window.location.href = '/';
@@ -548,7 +497,8 @@
     window.restartMatch = function () {
         document.getElementById('battle-modal').classList.remove('active');
         if (!bsMp || !roomCode) return;
-        bsMp.action(roomCode, 'restart_game').then(res => {
+        const action = currentState.players.length < 2 ? 'reset_lobby' : 'restart_game';
+        bsMp.action(roomCode, action).then(res => {
             if (res.error) showNotification(res.error, 'error');
             else if (res.state) renderState(res.state);
         });
@@ -1656,8 +1606,10 @@
         })
             .then(res => res.json())
             .then(data => {
-                if (data.fleet && data.fleet.length > 0) {
+                if (code === roomCode && currentState?.status === 'battle' &&
+                    !myPrivateFleet && data.fleet?.length) {
                     myPrivateFleet = data.fleet;
+                    renderState(currentState);
                 }
             })
             .catch(() => { });
@@ -1795,11 +1747,11 @@
         showScreen('screen-battle');
 
         // Fetch private fleet if not loaded
-        if (!myPrivateFleet) {
+        if (!myPrivateFleet && players.includes(myUsername) && state.status === 'battle') {
             fetchMyFleet(roomCode);
         }
 
-        const opponent = players.find(p => p !== myUsername) || 'Gegner';
+        const opponent = players.find(p => p !== myUsername) || state.forfeited_by || 'Gegner';
         const scores = state.scores || {};
         const scoreDisp = document.getElementById('score-display');
         if (scoreDisp) {
@@ -2018,7 +1970,9 @@
         const myShotMap = new Map();
         myShots.forEach(s => myShotMap.set(`${s.row},${s.col}`, s.result));
 
-        const myFleetToRender = myPrivateFleet || placedFleet || [];
+        const myFleetToRender = state.status === 'finished'
+            ? (state.fleets?.[myUsername] || [])
+            : (myPrivateFleet || placedFleet || []);
 
         for (let r = 0; r < GRID_SIZE; r++) {
             for (let c = 0; c < GRID_SIZE; c++) {
@@ -2082,6 +2036,13 @@
                 icon.innerHTML = '<svg width="60" height="60" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>';
             }
 
+            if (state.forfeited_by) {
+                headline.textContent = `${state.winner} GEWINNT!`;
+                subtext.textContent = `${state.forfeited_by} hat das Spiel verlassen.`;
+            }
+            const restart = modal.querySelector('.btn-primary');
+            restart.style.display = players.includes(myUsername) ? '' : 'none';
+            restart.textContent = players.length < 2 ? 'ZURÜCK ZUR LOBBY' : 'REVANCHE FORDERN ↺';
             modal.classList.add('active');
         } else {
             modal.classList.remove('active');

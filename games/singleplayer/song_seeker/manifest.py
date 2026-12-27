@@ -6,6 +6,7 @@ MANIFEST = GameManifest(
     subtitle='Interaktives Musik-Ratespiel im Hitster-Stil.',
     tag='Music Tool',
     game_type='singleplayer',
+    portal_section='tools',
     route_prefix='/song-seeker',
     template='song_seeker.html',
     card_class='card-song-seeker',

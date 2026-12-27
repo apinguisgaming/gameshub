@@ -184,7 +184,7 @@ class MultiplayerBlueprint(Blueprint):
                     code = (room_code or request.form.get('room_code') or data.get('room_code') or '').upper().strip()
                     if not code:
                         return jsonify({'error': 'Kein Raumcode angegeben'}), 400
-                    return self._call_handler(fn, room_code=code, user=user, data=data)
+                    return self.dispatch_action(code, name, user, data)
 
                 endpoint_rc = f"{self.name}_{name}_rc"
                 endpoint_root = f"{self.name}_{name}_root"
@@ -194,6 +194,18 @@ class MultiplayerBlueprint(Blueprint):
                     self.add_url_rule(f'/{name}', endpoint_root, route_wrapper, methods=['POST'])
             return fn
         return decorator
+
+    def public_snapshot(self, room_code):
+        state = get_room_state(self.game_id, room_code)
+        return self.sanitize_state_func(state) if state else None
+
+    def _leave(self, code, username):
+        state = leave_room(self.game_id, code, username)
+        if state and self.on_leave_fn:
+            self.on_leave_fn(code, state, username)
+        if state:
+            self.trigger_update(code, state)
+        return jsonify({'success': True})
 
     def _register_standard_routes(self) -> None:
         """Wires standard room discovery, creation, join, leave, state, and heartbeat endpoints."""
@@ -207,7 +219,6 @@ class MultiplayerBlueprint(Blueprint):
         custom_create_fn = self.custom_create_room_fn
         template_context_fn = self.template_context
         on_join_fn = self.on_join_fn
-        on_leave_fn = self.on_leave_fn
         on_heartbeat_fn = self.on_heartbeat_fn
 
         @bp.route('/', methods=['GET'])
@@ -302,20 +313,15 @@ class MultiplayerBlueprint(Blueprint):
             if not code:
                 return jsonify({'success': True})
 
-            state = leave_room(game_id, code, username)
-            if state and on_leave_fn:
-                on_leave_fn(code, state, username)
-            if state:
-                bp.trigger_update(code, state)
-            return jsonify({'success': True})
+            return bp._leave(code, username)
 
         @bp.route('/<room_code>/state', methods=['GET'])
         @login_required
         def handle_get_state(room_code):
-            state = get_room_state(game_id, room_code)
-            if not state:
+            snapshot = bp.public_snapshot(room_code)
+            if snapshot is None:
                 return jsonify({'error': 'Raum nicht gefunden'}), 404
-            return jsonify(sanitize_fn(state))
+            return jsonify(snapshot)
 
         @bp.route('/<room_code>/heartbeat', methods=['POST'])
         @bp.route('/heartbeat', methods=['POST'])

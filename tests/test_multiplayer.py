@@ -1,0 +1,343 @@
+"""HTTP contracts for real game blueprints, SQLite and outgoing room events."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import json
+from threading import Barrier
+from unittest.mock import Mock
+
+import pytest
+
+import storage
+from apps.auth.decorators import invalidate_auth_cache
+from engine import broadcasting, heartbeat
+from engine.delta import BroadcastTracker, apply_state_delta
+from engine.registry import get_game
+from flask_app import app
+from games import discover_games
+from storage.sqlite_adapter import SQLiteStorage
+
+
+GAMES = [g.id for g in discover_games() if g.game_type == "multiplayer"]
+DUELS = ["connect_four", "battleship"]
+
+
+def ok(response):
+    assert response.status_code == 200, response.get_data(as_text=True)
+    return response.get_json()
+
+
+@pytest.fixture(autouse=True)
+def isolated_game(tmp_path, monkeypatch):
+    db = SQLiteStorage(tmp_path / "rooms.db")
+    monkeypatch.setattr(storage, "_storage_instance", db)
+    monkeypatch.setitem(app.config, "TESTING", True)
+    invalidate_auth_cache()
+    # Execute the real payload builder synchronously, with no external delivery.
+    publisher = Mock()
+    monkeypatch.setattr(broadcasting, "get_pusher_client", lambda: publisher)
+    monkeypatch.setattr(broadcasting, "broadcast_tracker", BroadcastTracker())
+    monkeypatch.setattr(broadcasting, "_broadcast_pool", Mock(submit=lambda job: job()))
+    yield publisher
+    invalidate_auth_cache()
+
+
+def client(name):
+    db = storage.get_storage()
+    user = db.get_user_by_username(name)
+    user_id = user["id"] if user else db.create_user(name, "unused")
+    browser = app.test_client()
+    with browser.session_transaction() as session:
+        session["user_id"] = user_id
+    return browser
+
+
+class Room:
+    def __init__(self, game):
+        self.game = get_game(game)
+        self.host = client("Host")
+        self.code = ok(self.host.post(self.game.route_prefix + "/create"))["room_code"]
+        self.url = f"{self.game.route_prefix}/{self.code}"
+
+    def state(self):
+        return storage.get_storage().load_lobby(self.game.id, self.code)
+
+    def join(self, name):
+        player = client(name)
+        ok(player.post(self.url + "/join"))
+        return player
+
+    def start(self):
+        for i in range(1, self.game.min_players):
+            self.join(f"Player{i}")
+        ok(self.host.post(self.url + "/start_game"))
+        assert self.state()["status"] != "lobby"
+
+
+@pytest.mark.parametrize("game", GAMES)
+def test_lobby_lifecycle(game):
+    room = Room(game)
+    listing = ok(room.host.get(room.game.route_prefix + "/rooms"))
+    assert room.code in [entry["room_code"] for entry in listing["rooms"]]
+    assert room.state()["players"] == ["Host"]
+    assert room.host.post(room.url + "/start_game").status_code == 400
+    guest = room.join("Guest")
+    reconnected = room.join("Guest")
+    assert room.state()["players"] == ["Host", "Guest"]
+    before = room.state()
+    assert guest.post(room.url + "/start_game").status_code == 403
+    assert app.test_client().post(room.url + "/join", json={}).status_code == 401
+    assert room.state() == before
+    ok(room.host.post(room.url + "/leave"))
+    state = ok(reconnected.get(room.url + "/state"))
+    assert state["host"] == "Guest"
+    assert state["players"] == ["Guest"]
+    ok(reconnected.post(room.url + "/leave"))
+    assert room.state() is None
+    assert guest.get(room.url + "/state").status_code == 404
+
+
+@pytest.mark.parametrize("game", GAMES)
+def test_capacity_and_room_isolation(game):
+    room = Room(game)
+    other = Room(game)
+    for i in range(1, room.game.max_players):
+        room.join(f"Player{i}")
+    full = room.state()["players"]
+    response = client("Extra").post(room.url + "/join")
+    if game in ("song_guesser", "secret_hitler"):
+        assert response.status_code == 400
+    else:
+        ok(response)
+        assert room.state()["spectators"] == ["Extra"]
+    assert len(full) == room.game.max_players
+    assert room.state()["players"] == full
+    assert other.state()["players"] == ["Host"]
+    assert not other.state().get("spectators")
+
+
+@pytest.mark.parametrize("game", GAMES)
+def test_active_room_reconnect_and_spectator(game):
+    room = Room(game)
+    room.start()
+    before = room.state()
+    player = room.join("Player1")
+    viewer = room.join("Viewer")
+    assert room.state()["players"] == before["players"]
+    assert room.state()["spectators"] == ["Viewer"]
+    assert room.state()["status"] == before["status"]
+    assert viewer.post(room.url + "/start_game").status_code == 403
+    ok(viewer.post(room.url + "/leave"))
+    assert not room.state()["spectators"]
+    assert ok(player.get(room.url + "/state"))["status"] == before["status"]
+
+
+def test_heartbeat_timeout_recovery_and_eviction(monkeypatch):
+    now = 1000
+    monkeypatch.setattr(heartbeat, "time", Mock(time=lambda: now))
+    args = ("connect_four", "ABCD")
+    heartbeat.process_heartbeat(*args, "Guest")
+    now += 46
+    assert heartbeat.process_heartbeat(*args, "Host").offline_players == ["Guest"]
+    assert not heartbeat.process_heartbeat(*args, "Guest").offline_players
+    now += 301
+    assert heartbeat.process_heartbeat(*args, "Host").kicked_players == ["Guest"]
+    assert storage.get_storage().get_room_heartbeats(*args) == {"Host": now}
+
+
+def test_connect_four_sync_result_and_restart(isolated_game):
+    room = Room("connect_four")
+    room.start()
+    guest = client("Player1")
+    viewer = room.join("Viewer")
+    before = room.state()
+    assert viewer.post(room.url + "/drop_disc", json={"col": 0}).status_code == 403
+    assert guest.post(room.url + "/drop_disc", json={"col": 0}).status_code == 400
+    assert room.state() == before
+    for i in range(7):
+        actor = guest if i % 2 else room.host
+        reply = ok(actor.post(room.url + "/action", json={"action": "drop_disc", "col": i % 2}))
+        stored, version = storage.get_storage().load_versioned_lobby("connect_four", room.code)
+        assert reply["state"] == ok(viewer.get(room.url + "/state")) == {**stored, "_room_version": version}
+    assert room.state()["winner"] == "Host"
+    snapshot = {}
+    for event in isolated_game.trigger.call_args_list:
+        channel, _, payload = event.args
+        assert channel == f"connect_four-{room.code}"
+        if payload.get("_delta"):
+            assert payload["_base_version"] == snapshot["_room_version"]
+        snapshot = apply_state_delta(snapshot, payload) if payload.get("_delta") else deepcopy(payload)
+    assert snapshot == ok(viewer.get(room.url + "/state"))
+    assert "_room_version" not in room.state()
+    assert room.host.post(room.url + "/drop_disc", json={"col": 0}).status_code == 400
+    db = storage.get_storage()
+    for name in ("Host", "Player1"):
+        stats = db.get_stats(db.get_user_by_username(name)["id"], "connect_four")
+        assert stats["games_played"] == 1
+        assert stats["wins"] == int(name == "Host")
+        assert stats["losses"] == int(name == "Player1")
+    assert viewer.post(room.url + "/restart_game").status_code == 403
+    ok(guest.post(room.url + "/restart_game"))
+    state = room.state()
+    assert state["status"] == "playing" and state["winner"] is None
+    assert all(cell is None for row in state["board"] for cell in row)
+
+
+def test_fleet_visible_only_to_owner(isolated_game):
+    room = Room("battleship")
+    room.start()
+    fleet = ok(room.host.get("/battleship/random_fleet"))["fleet"]
+    ok(room.host.post(room.url + "/confirm_fleet", json={"fleet": fleet}))
+    assert ok(room.host.get(room.url + "/my_fleet"))["fleet"] == room.state()["fleets"]["Host"]
+    for browser in (client("Player1"), room.join("Viewer")):
+        assert not ok(browser.get(room.url + "/my_fleet"))["fleet"]
+        assert not ok(browser.get(room.url + "/state"))["fleets"]["Host"]
+    assert isolated_game.trigger.called
+    for event in isolated_game.trigger.call_args_list:
+        assert '"coords"' not in json.dumps(event.args[2])
+
+
+@pytest.mark.parametrize("game", ["secret_hitler", "song_guesser"])
+def test_hidden_information_in_snapshots_and_updates(game, isolated_game):
+    room = Room(game)
+    room.start()
+    viewer = room.join("Viewer")
+    public = ok(viewer.get(room.url + "/state"))
+    assert isolated_game.trigger.called
+    updates = [call.args[2] for call in isolated_game.trigger.call_args_list]
+    if game == "secret_hitler":
+        assert room.state()["roles"]
+        for data in [public, *updates]:
+            fields = data.get("changes", data)
+            for key in ("roles", "all_roles", "deck", "hand", "action_payload"):
+                assert not fields.get(key)
+    else:
+        assert room.state()["round"]["correct_answer"]
+        for data in [public, *updates]:
+            fields = data.get("changes", data)
+            assert not fields.get("next_round_cache")
+            assert not fields.get("round", {}).get("correct_answer")
+
+
+@pytest.mark.parametrize("game", GAMES)
+def test_spectator_rejoin_is_idempotent(game):
+    room = Room(game)
+    room.start()
+    room.join("Viewer")
+    room.join("Viewer")
+    viewers = room.state()["spectators"]
+    assert viewers == ["Viewer"]
+
+
+@pytest.mark.parametrize("game", DUELS)
+@pytest.mark.parametrize("leaver", ["Host", "Player1"])
+def test_departure_awards_forfeit(game, leaver):
+    room = Room(game)
+    room.start()
+    winner = "Host" if leaver == "Player1" else "Player1"
+    for _ in range(2):
+        ok(client(leaver).post(room.url + "/leave"))
+    state = room.state()
+    assert state["players"] == [winner]
+    assert state["host"] == state["winner"] == winner
+    assert state["forfeited_by"] == leaver
+    assert state["status"] == "finished" and state["scores"][winner] == 1
+    db = storage.get_storage()
+    for name, result in ((winner, "wins"), (leaver, "losses")):
+        stats = db.get_stats(db.get_user_by_username(name)["id"], game)
+        assert stats[result] == stats["games_played"] == 1
+    ok(client(winner).post(room.url + "/reset_lobby"))
+    room.join("Replacement")
+    ok(client(winner).post(room.url + "/start_game"))
+    assert "forfeited_by" not in room.state()
+    assert room.state()["players"] == [winner, "Replacement"]
+
+
+@pytest.mark.parametrize("winning", [False, True])
+def test_simultaneous_moves_on_same_turn(monkeypatch, isolated_game, winning):
+    room = Room("connect_four")
+    room.start()
+    if winning:
+        for _ in range(3):
+            ok(room.host.post(room.url + "/drop_disc", json={"col": 0}))
+            ok(client("Player1").post(room.url + "/drop_disc", json={"col": 1}))
+    isolated_game.trigger.reset_mock()
+    tabs = [client("Host"), client("Host")]
+    loaded = Barrier(2, timeout=5)
+    db = storage.get_storage()
+    original = db.load_versioned_lobby
+
+    def read_same_turn(*args, **kwargs):
+        state = original(*args, **kwargs)
+        assert state[0]["turn"] == "Host"
+        loaded.wait()
+        return state
+
+    with monkeypatch.context() as race, ThreadPoolExecutor(max_workers=2) as pool:
+        race.setattr(db, "load_versioned_lobby", read_same_turn)
+        moves = [pool.submit(tab.post, room.url + "/drop_disc", json={"col": 0 if winning else col})
+                 for col, tab in enumerate(tabs)]
+        responses = [move.result() for move in moves]
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    assert isolated_game.trigger.call_count == 1
+    accepted = next(r for r in responses if r.status_code == 200)
+    assert ok(accepted)["state"] == ok(room.host.get(room.url + "/state"))
+    assert ok(accepted)["state"] == {**room.state(), "_room_version": db.load_versioned_lobby("connect_four", room.code)[1]}
+    if winning:
+        assert room.state()["winner"] == "Host"
+        for name in ("Host", "Player1"):
+            assert db.get_stats(db.get_user_by_username(name)["id"], "connect_four")["games_played"] == 1
+
+
+def test_failed_result_write_rolls_back_room_and_stats(monkeypatch, isolated_game):
+    room = Room("battleship")
+    room.start()
+    db = storage.get_storage()
+    before = room.state()
+    apply = db._apply_stats
+
+    def fail_after_stats(conn, records):
+        apply(conn, records)
+        raise RuntimeError("Simulated database failure")
+
+    isolated_game.trigger.reset_mock()
+    monkeypatch.setattr(db, "_apply_stats", fail_after_stats)
+    with pytest.raises(RuntimeError, match="Simulated database failure"):
+        room.host.post(room.url + "/leave")
+    assert room.state() == before
+    assert not isolated_game.trigger.called
+    for name in before["players"]:
+        assert db.get_stats(db.get_user_by_username(name)["id"], "battleship") is None
+
+
+def test_battleship_fleet_and_battle_forfeit():
+    room = Room("battleship")
+    room.start()
+    viewer = room.join("Viewer")
+    for player in (room.host, client("Player1")):
+        fleet = ok(player.get("/battleship/random_fleet"))["fleet"]
+        assert viewer.post(room.url + "/confirm_fleet", json={"fleet": fleet}).status_code == 403
+        ok(player.post(room.url + "/confirm_fleet", json={"fleet": fleet}))
+    assert room.state()["status"] == "battle"
+    ok(viewer.post(room.url + "/leave"))
+    assert room.state()["status"] == "battle"
+    ok(room.host.post(room.url + "/leave"))
+    assert room.state()["winner"] == "Player1"
+
+
+def test_last_player_leave_rechecks_roster_before_deleting(monkeypatch):
+    room = Room("connect_four")
+    db = storage.get_storage()
+    delete = db.delete_lobby
+
+    def join_before_delete(game_id, code, expected_version):
+        state = room.state()
+        state["players"].append("Guest")
+        db.save_lobby(game_id, code, state, player_count=2, expected_version=expected_version)
+        delete(game_id, code, expected_version=expected_version)
+
+    guest = client("Guest")
+    monkeypatch.setattr(db, "delete_lobby", join_before_delete)
+    ok(room.host.post(room.url + "/leave"))
+    assert room.state()["players"] == ["Guest"]
+    assert room.state()["host"] == "Guest"
+    assert ok(guest.get(room.url + "/state"))["status"] == "lobby"

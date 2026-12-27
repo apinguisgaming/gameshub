@@ -1,5 +1,4 @@
-from apps.geobingo import logic as geobingo_logic
-from apps.geobingo import geo_countries as geobingo_geo
+from games.multiplayer.geo_bingo import logic as geobingo_logic
 from flask_app import app
 
 def test_logic_record_proof_blocked():
@@ -57,7 +56,7 @@ def test_flask_check_location_route():
         sess['user_id'] = user_id
 
     # Test direct check without room
-    res = client.post('/geobingo/check_location', json={
+    res = client.post('/geo-bingo/check_location', json={
         'lat': 52.5200,
         'lng': 13.4050
     })
@@ -66,7 +65,7 @@ def test_flask_check_location_route():
     assert data['country'] is not None
     assert data['country']['code'] == 'DE'
     # Test country polygons endpoint
-    poly_res = client.get('/geobingo/country_polygons?codes=DE,FR')
+    poly_res = client.get('/geo-bingo/country_polygons?codes=DE,FR')
     assert poly_res.status_code == 200
     poly_data = poly_res.get_json()
     assert poly_data['success'] is True

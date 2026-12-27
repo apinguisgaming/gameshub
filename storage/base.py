@@ -1,6 +1,6 @@
 """Abstract base class for storage adapters in GameHub."""
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class BaseStorage(ABC):
@@ -63,7 +63,9 @@ class BaseStorage(ABC):
         state: Dict[str, Any],
         host_user_id: Optional[int] = None,
         player_count: int = 0,
-        status: str = 'lobby'
+        status: str = 'lobby',
+        expected_version: Optional[int] = None,
+        stats: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Save or update a multiplayer lobby."""
         pass
@@ -74,7 +76,12 @@ class BaseStorage(ABC):
         pass
 
     @abstractmethod
-    def delete_lobby(self, game_id: str, room_code: str) -> None:
+    def load_versioned_lobby(self, game_id: str, room_code: str) -> Optional[Tuple[Dict[str, Any], int]]:
+        """Read the lobby and its write version in one query."""
+        pass
+
+    @abstractmethod
+    def delete_lobby(self, game_id: str, room_code: str, expected_version: Optional[int] = None) -> None:
         """Delete a multiplayer lobby."""
         pass
 

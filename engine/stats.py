@@ -21,6 +21,11 @@ def record_match_outcome(
         losers: List of losing usernames
         scores: Optional mapping of username -> score/high_score
     """
+    get_storage().batch_update_stats(match_records(game_id, winners, losers, scores))
+
+
+def match_records(game_id, winners, losers, scores=None) -> List[Dict[str, Any]]:
+    """Build deltas without writing them so a match can commit with its room."""
     storage = get_storage()
     records: List[Dict[str, Any]] = []
     scores = scores or {}
@@ -47,5 +52,4 @@ def record_match_outcome(
 
         records.append(rec)
 
-    if records:
-        storage.batch_update_stats(records)
+    return records

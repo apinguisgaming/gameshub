@@ -11,7 +11,6 @@
     let currentUser = null;
     let myColor = null;
     let lastRenderedBoard = null;
-    let pollInterval = null;
 
     // Web Audio Sound Synthesizer (Zero asset dependencies)
     const AudioFX = {
@@ -89,48 +88,18 @@
         if (target) target.classList.add('active');
     }
 
-    let roomListTimer = null;
+    const roomListController = window.GameLobby && window.GameLobby.createRoomListController
+        ? window.GameLobby.createRoomListController({
+            routePrefix: '/connect-four',
+            container: '#room-list-container',
+            screen: '#screen-entry',
+            maxPlayers: 2,
+            intervalMs: 3000
+        })
+        : null;
 
     window.loadRoomList = function (silent) {
-        const container = document.getElementById('room-list-container');
-        if (!container) return;
-        if (!silent) {
-            container.innerHTML = '<div class="room-list-empty">Lade offene Räume...</div>';
-        }
-        fetch('/connect-four/rooms', {
-            headers: { 'X-Auth-Token': window.GameHub.auth.getToken() }
-        })
-            .then(res => res.json())
-            .then(data => {
-                const rooms = data.rooms || [];
-                if (rooms.length === 0) {
-                    container.innerHTML = '<div class="room-list-empty">Keine offenen Räume.<br>Erstelle oben den ersten Raum!</div>';
-                    return;
-                }
-                let html = '';
-                rooms.forEach(r => {
-                    const isLobby = r.status === 'lobby';
-                    const statusClass = isLobby ? 'status-lobby' : 'status-playing';
-                    const statusText = isLobby ? 'LOBBY' : 'IN SPIEL';
-                    const btnText = (isLobby && (r.player_count || 1) < 2) ? 'BEITRETEN' : 'ZUSCHAUEN';
-                    html += `
-                        <div class="lobby-room-row">
-                            <div class="lobby-room-info">
-                                <div class="lobby-room-header">
-                                    <span class="lobby-room-code">${r.room_code}</span>
-                                    <span class="lobby-room-badge ${statusClass}">${statusText}</span>
-                                </div>
-                                <div class="lobby-room-meta">Host: <strong>${r.host_username || 'Host'}</strong> • ${r.player_count || 1}/2 Spieler</div>
-                            </div>
-                            <button type="button" class="btn-lobby-join" onclick="window.location.href='/connect-four/${r.room_code}'">${btnText} ➜</button>
-                        </div>
-                    `;
-                });
-                container.innerHTML = html;
-            })
-            .catch(() => {
-                if (!silent) container.innerHTML = '<div class="room-list-empty" style="color:#e63946;">Fehler beim Laden der Räume.</div>';
-            });
+        if (roomListController) return roomListController.load(silent);
     };
 
     // Initialize application
@@ -146,14 +115,7 @@
         } else {
             showScreen('screen-entry');
             window.loadRoomList();
-            if (!roomListTimer) {
-                roomListTimer = setInterval(() => {
-                    const entryScreen = document.getElementById('screen-entry');
-                    if (entryScreen && entryScreen.classList.contains('active')) {
-                        window.loadRoomList(true);
-                    }
-                }, 3000);
-            }
+            if (roomListController) roomListController.start();
         }
     }
 
@@ -192,25 +154,7 @@
                 return;
             }
 
-            // Start heartbeat
-            c4Mp.startHeartbeat(code, 15000);
-
-            // Subscribe via Pusher
-            c4Mp.subscribe(code, (state) => {
-                renderState(state);
-            });
-
-            // Polling fallback every 3s in case WebSockets are disabled
-            if (pollInterval) clearInterval(pollInterval);
-            pollInterval = setInterval(() => {
-                c4Mp.getState(code).then(renderState).catch(() => { });
-            }, 3000);
-
-            if (res.state) {
-                renderState(res.state);
-            } else {
-                c4Mp.getState(code).then(renderState);
-            }
+            c4Mp.watchRoom(code, renderState);
         }).catch(err => {
             console.error('Join error', err);
             window.location.href = '/connect-four';
@@ -219,15 +163,18 @@
 
     window.copyRoomLink = function () {
         const url = window.location.href;
-        navigator.clipboard.writeText(url).then(() => {
-            alert('Raum-Link in die Zwischenablage kopiert!');
-        }).catch(() => {
-            prompt('Kopiere diesen Link:', url);
-        });
+        if (window.GameLobby && typeof window.GameLobby.copyCode === 'function') {
+            window.GameLobby.copyCode(
+                url,
+                () => alert('Raum-Link in die Zwischenablage kopiert!'),
+                () => prompt('Kopiere diesen Link:', url)
+            );
+            return;
+        }
+        prompt('Kopiere diesen Link:', url);
     };
 
     window.leaveRoom = function () {
-        if (pollInterval) clearInterval(pollInterval);
         if (c4Mp && roomCode) {
             c4Mp.leaveRoom(roomCode).finally(() => {
                 window.location.href = '/connect-four';
@@ -239,7 +186,6 @@
 
     window.leaveRoomToHub = function (e) {
         if (e) e.preventDefault();
-        if (pollInterval) clearInterval(pollInterval);
         if (c4Mp && roomCode) {
             c4Mp.leaveRoom(roomCode).finally(() => {
                 window.location.href = '/';
@@ -260,7 +206,8 @@
     window.restartGame = function () {
         document.getElementById('game-over-modal').classList.remove('active');
         if (!c4Mp || !roomCode) return;
-        c4Mp.action(roomCode, 'restart_game').then(res => {
+        const action = currentState.players.length < 2 ? 'reset_lobby' : 'restart_game';
+        c4Mp.action(roomCode, action).then(res => {
             if (res.error) alert(res.error);
             else if (res.state) renderState(res.state);
         });
@@ -347,7 +294,7 @@
 
         // Scoreboard
         const p1 = players[0] || 'Spieler 1';
-        const p2 = players[1] || 'Spieler 2';
+        const p2 = players[1] || state.forfeited_by || 'Spieler 2';
         const scores = state.scores || {};
         const score1El = document.getElementById('score-p1');
         const score2El = document.getElementById('score-p2');
@@ -448,6 +395,12 @@
                 icon.textContent = '👏';
             }
 
+            if (state.forfeited_by) {
+                subtext.textContent = `${state.forfeited_by} hat das Spiel verlassen.`;
+            }
+            const restart = modal.querySelector('.btn-primary');
+            restart.style.display = players.includes(myUsername) ? '' : 'none';
+            restart.textContent = players.length < 2 ? 'ZURÜCK ZUR LOBBY' : 'NOCHMAL SPIELEN ↺';
             document.getElementById('m-score-p1-name').textContent = p1;
             document.getElementById('m-score-p1-val').textContent = scores[p1] || 0;
             document.getElementById('m-score-p2-name').textContent = p2;

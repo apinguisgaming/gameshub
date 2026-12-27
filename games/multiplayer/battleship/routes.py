@@ -1,112 +1,25 @@
 """Battleship (Schiffe Versenken) routes and multiplayer actions."""
-import logging
 from flask import jsonify, request
 from apps.auth.decorators import login_required, get_current_user
 from engine.rooms import (
     get_room_state,
     validate_game_start,
 )
-from engine.multiplayer import create_multiplayer_blueprint
-from engine.stats import record_match_outcome
+from engine.duels import DuelBlueprint
 from . import logic as bs_logic
 
-logger = logging.getLogger(__name__)
 GAME_ID = 'battleship'
 
 
-def handle_bs_join(room_code: str, user: dict, data: dict):
-    """Custom join handler managing player capacity and spectator assignment."""
-    state = get_room_state(GAME_ID, room_code)
-    if not state:
-        return jsonify({'error': f"Raum '{room_code}' nicht gefunden"}), 404
-
-    name = user['username']
-    players = state.setdefault('players', [])
-    spectators = state.setdefault('spectators', [])
-
-    if name not in players and name not in spectators:
-        if state.get('status') in ('placement', 'battle', 'finished') or len(players) >= 2:
-            spectators.append(name)
-        else:
-            players.append(name)
-            state.setdefault('scores', {})[name] = 0
-
-    if not state.get('host') or state['host'] not in players:
-        state['host'] = players[0] if players else (spectators[0] if spectators else name)
-
-    trigger_update(room_code, state)
-    return jsonify(bs_logic.get_client_safe_state(state, for_player=name))
-
-
-def handle_bs_leave(room_code: str, state: dict, username: str):
-    """Handles forfeit or room cleanup on player leave."""
-    players = state.get('players', [])
-    spectators = state.get('spectators', [])
-
-    if username in spectators:
-        spectators.remove(username)
-
-    if username in players:
-        players.remove(username)
-        if state.get('status') in ('placement', 'battle') and players:
-            remaining_player = players[0]
-            state['status'] = 'finished'
-            state['winner'] = remaining_player
-            scores = state.setdefault('scores', {})
-            scores[remaining_player] = scores.get(remaining_player, 0) + 1
-            record_game_results_if_ended(state)
-        elif len(players) < 2:
-            state['status'] = 'lobby'
-            state['fleets'] = {}
-            state['shots'] = {}
-            state['ready'] = {}
-            state['winner'] = None
-
-
-battleship_bp = create_multiplayer_blueprint(
+battleship_bp = DuelBlueprint(
     game_id=GAME_ID,
-    bp_name='battleship_bp',
+    name='battleship_bp',
     url_prefix='/battleship',
     template='battleship.html',
     initial_state_factory=bs_logic.get_initial_state,
     sanitize_state_func=bs_logic.get_client_safe_state,
-    max_players=2,
-    min_players=2,
-    allow_spectator=True,
-    on_join=handle_bs_join,
-    on_leave=handle_bs_leave,
+    active_phases=('placement', 'battle'),
 )
-
-
-def trigger_update(room_code: str, state: dict, event_name: str = 'state-update', force_full: bool = False):
-    """Broadcasts sanitized state via Pusher and saves to SQLite storage."""
-    code = room_code.upper().strip()
-    payload = bs_logic.get_client_safe_state(state)
-    return battleship_bp.trigger_update(
-        room_code=code,
-        state=state,
-        event_name=event_name,
-        force_full=force_full,
-        custom_payload=payload
-    )
-
-
-def record_game_results_if_ended(state: dict):
-    """Persists match results to storage in a single transaction."""
-    if state.get('status') != 'finished' or state.get('stats_recorded'):
-        return
-
-    winner = state.get('winner')
-    players = state.get('players', [])
-    if winner and winner in players:
-        losers = [p for p in players if p != winner]
-        state['stats_recorded'] = True
-        record_match_outcome(
-            game_id=GAME_ID,
-            winners=[winner],
-            losers=losers,
-            scores=state.get('scores', {})
-        )
 
 
 @battleship_bp.route('/<room_code>/my_fleet', methods=['GET'])
@@ -148,8 +61,7 @@ def action_start_game(room_code: str, user: dict, state: dict, data: dict):
     if not success:
         return jsonify({'error': msg}), 400
 
-    trigger_update(room_code, state)
-    return jsonify({'success': True, 'state': bs_logic.get_client_safe_state(state, for_player=user['username'])})
+    return {}
 
 
 @battleship_bp.action('confirm_fleet')
@@ -160,8 +72,7 @@ def action_confirm_fleet(room_code: str, user: dict, state: dict, data: dict):
     if not success:
         return jsonify({'error': msg}), 400
 
-    trigger_update(room_code, state)
-    return jsonify({'success': True, 'message': msg, 'state': bs_logic.get_client_safe_state(state, for_player=user['username'])})
+    return {'message': msg}
 
 
 @battleship_bp.action('fire_shot')
@@ -181,16 +92,7 @@ def action_fire_shot(room_code: str, user: dict, state: dict, data: dict):
     if not success:
         return jsonify({'error': msg}), 400
 
-    if state.get('status') == 'finished':
-        record_game_results_if_ended(state)
-
-    trigger_update(room_code, state)
-    return jsonify({
-        'success': True,
-        'message': msg,
-        'shot': shot_record,
-        'state': bs_logic.get_client_safe_state(state, for_player=user['username'])
-    })
+    return {'message': msg, 'shot': shot_record}
 
 
 @battleship_bp.action('restart_game')
@@ -204,8 +106,7 @@ def action_restart_game(room_code: str, user: dict, state: dict, data: dict):
     if not success:
         return jsonify({'error': msg}), 400
 
-    trigger_update(room_code, state)
-    return jsonify({'success': True, 'state': bs_logic.get_client_safe_state(state, for_player=user['username'])})
+    return {}
 
 
 @battleship_bp.action('reset_lobby')
@@ -221,8 +122,7 @@ def action_reset_lobby(room_code: str, user: dict, state: dict, data: dict):
     state['winner'] = None
     state['last_shot'] = None
 
-    trigger_update(room_code, state)
-    return jsonify({'success': True, 'state': bs_logic.get_client_safe_state(state, for_player=user['username'])})
+    return {}
 
 
 @battleship_bp.route('/commanders', methods=['GET'])
@@ -243,8 +143,7 @@ def action_set_game_mode(room_code: str, user: dict, state: dict, data: dict):
         return jsonify({'error': 'Ungültiger Spielmodus'}), 400
 
     state['game_mode'] = mode
-    trigger_update(room_code, state)
-    return jsonify({'success': True, 'state': bs_logic.get_client_safe_state(state, for_player=user['username'])})
+    return {}
 
 
 @battleship_bp.action('select_commander')
@@ -255,8 +154,7 @@ def action_select_commander(room_code: str, user: dict, state: dict, data: dict)
         return jsonify({'error': 'Unbekannter Kommandant'}), 400
 
     state.setdefault('commanders', {})[user['username']] = cid
-    trigger_update(room_code, state)
-    return jsonify({'success': True, 'state': bs_logic.get_client_safe_state(state, for_player=user['username'])})
+    return {}
 
 
 @battleship_bp.action('fire_ability')
@@ -279,13 +177,4 @@ def action_fire_ability(room_code: str, user: dict, state: dict, data: dict):
     if not success:
         return jsonify({'error': msg}), 400
 
-    if state.get('status') == 'finished':
-        record_game_results_if_ended(state)
-
-    trigger_update(room_code, state)
-    return jsonify({
-        'success': True,
-        'message': msg,
-        'result': result_data,
-        'state': bs_logic.get_client_safe_state(state, for_player=user['username'])
-    })
+    return {'message': msg, 'result': result_data}

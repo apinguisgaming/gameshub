@@ -234,7 +234,7 @@ class GameHubPlatformTests(unittest.TestCase):
 
     def test_08_impostor_static_words(self):
         """Verify impostor static words file exists in colocated package and is served via static route."""
-        words_path = config.GAMES_DIR / 'impostor' / 'static' / 'words.json'
+        words_path = self.app.extensions['game_roots']['impostor'] / 'static' / 'words.json'
         self.assertTrue(words_path.exists(), f"Colocated words file does not exist at {words_path}")
         with open(words_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
@@ -377,7 +377,7 @@ class GameHubPlatformTests(unittest.TestCase):
 
     def test_12_secret_hitler_state_no_hand_leak(self):
         """Verify broadcast state does not leak policy hand or action payload."""
-        from games.secret_hitler import logic as secret_logic
+        from games.multiplayer.secret_hitler import logic as secret_logic
         state = secret_logic.get_initial_state()
         state['players'] = ['A', 'B']
         state['hand'] = ['Liberal', 'Fascist', 'Fascist']
@@ -615,7 +615,7 @@ class GameHubPlatformTests(unittest.TestCase):
 
     def test_20_song_library_memory_cache(self):
         """Verify song data library is cached in memory across calls."""
-        from games.song_guesser.logic import load_songs_library
+        from games.multiplayer.song_guesser.logic import load_songs_library
         lib1 = load_songs_library()
         lib2 = load_songs_library()
         self.assertIs(lib1, lib2, "Song library is being re-parsed from disk instead of cached!")

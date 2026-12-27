@@ -1,5 +1,5 @@
 import time
-from apps.geobingo.geo_countries import get_country_at, is_location_blocked, get_all_countries_for_ui
+from games.multiplayer.geo_bingo.geo_countries import get_country_at, is_location_blocked, get_all_countries_for_ui
 
 def test_all():
     cities = [

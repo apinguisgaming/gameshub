@@ -46,6 +46,12 @@ def create_room(
     raise RuntimeError("Konnte keinen eindeutigen Raumcode generieren. Bitte erneut versuchen.")
 
 
+def add_spectator(state, username):
+    """Keep spectators unique, including rooms saved before reconnect deduplication."""
+    spectators = state.setdefault('spectators', [])
+    state['spectators'] = list(dict.fromkeys([*spectators, username]))
+
+
 def join_room(
     game_id: str,
     room_code: str,
@@ -125,7 +131,7 @@ def leave_room(game_id: str, room_code: str, username: str) -> Optional[Dict[str
         players.remove(username)
         removed = True
     if username in spectators:
-        spectators.remove(username)
+        spectators[:] = [name for name in spectators if name != username]
         removed = True
 
     if not removed:

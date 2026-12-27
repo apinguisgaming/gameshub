@@ -5,10 +5,11 @@ for all colocated games in the games/ directory.
 """
 import importlib
 import logging
-import os
+from pathlib import Path
 import pkgutil
 from typing import List, Optional
 from flask import Flask
+from jinja2 import ChoiceLoader, FileSystemLoader, PrefixLoader
 from engine.registry import GameManifest, register_game, get_all_games, clear_registry
 from engine.singleplayer import register_singleplayer_routes
 
@@ -28,70 +29,61 @@ CANONICAL_GAME_ORDER = [
 ]
 
 
+
+GAME_TYPES = ("multiplayer", "singleplayer")
+
+
+def _discover_packages():
+    """Use the package exporting each manifest as the source for all game paths."""
+    packages = {}
+    for kind in GAME_TYPES:
+        parent = Path(__file__).parent / kind
+        for _, name, is_package in pkgutil.iter_modules([str(parent)]):
+            if not is_package or name.startswith("_"):
+                continue
+            try:
+                module = importlib.import_module(f".{kind}.{name}", package=__name__)
+            except Exception:
+                logger.exception("Could not import game %s.%s", kind, name)
+                continue
+            manifest = getattr(module, "MANIFEST", None)
+            if not isinstance(manifest, GameManifest):
+                logger.warning("Skipping %s.%s without a game manifest", kind, name)
+                continue
+            if manifest.id != name or manifest.game_type != kind:
+                raise ValueError(f"Game {kind}/{name} must match its manifest ID and game type")
+            if name in packages:
+                raise ValueError(f"Duplicate game ID: {name}")
+            packages[name] = module
+
+    order = {name: index for index, name in enumerate(CANONICAL_GAME_ORDER)}
+    return [packages[name] for name in sorted(packages, key=lambda n: (order.get(n, len(order)), n))]
+
+
 def discover_games() -> List[GameManifest]:
-    """Dynamically discovers all game packages in the games/ directory and loads their manifests."""
-    manifests: List[GameManifest] = []
-    current_dir = os.path.dirname(__file__)
+    return [module.MANIFEST for module in _discover_packages()]
 
-    # 1. Load canonical games in preferred display order
-    loaded_ids = set()
-    for game_id in CANONICAL_GAME_ORDER:
-        pkg_dir = os.path.join(current_dir, game_id)
-        if os.path.isdir(pkg_dir):
-            try:
-                mod = importlib.import_module(f".{game_id}", package=__name__)
-                manifest = getattr(mod, 'MANIFEST', None)
-                if manifest and isinstance(manifest, GameManifest):
-                    manifests.append(manifest)
-                    loaded_ids.add(game_id)
-            except Exception as e:
-                logger.error(f"Failed to load game '{game_id}': {e}")
 
-    # 2. Discover any additional custom game packages added by developers
-    for _, name, is_pkg in pkgutil.iter_modules([current_dir]):
-        if is_pkg and name not in loaded_ids and not name.startswith('_'):
-            try:
-                mod = importlib.import_module(f".{name}", package=__name__)
-                manifest = getattr(mod, 'MANIFEST', None)
-                if manifest and isinstance(manifest, GameManifest):
-                    manifests.append(manifest)
-                    loaded_ids.add(name)
-            except Exception as e:
-                logger.warning(f"Failed to auto-discover game '{name}': {e}")
-
-    return manifests
+def game_template_loader(roots):
+    """Keep existing template names and support game-specific partials with identical names."""
+    loaders = {name: FileSystemLoader(str(root / "templates")) for name, root in roots.items()}
+    return ChoiceLoader([PrefixLoader({"games": PrefixLoader(loaders)}), *loaders.values()])
 
 
 def init_games_registry(app: Optional[Flask] = None) -> List[GameManifest]:
-    """Initializes the central GameHub registry and optionally wires Flask blueprints."""
+    packages = _discover_packages()
     clear_registry()
-    manifests = discover_games()
-
-    for manifest in manifests:
-        register_game(manifest)
+    for module in packages:
+        register_game(module.MANIFEST)
 
     if app is not None:
-        registered_bp_names = {bp.name for bp in app.blueprints.values()}
-
-        # 1. Register colocated game blueprints
-        for manifest in manifests:
-            try:
-                mod = importlib.import_module(f".{manifest.id}", package=__name__)
-                bp = getattr(mod, 'bp', None)
-                if bp is not None and bp.name not in registered_bp_names:
-                    app.register_blueprint(bp, url_prefix=manifest.route_prefix)
-                    registered_bp_names.add(bp.name)
-            except Exception as e:
-                logger.error(f"Failed to register blueprint for '{manifest.id}': {e}")
-
-        # 2. Auto-wire singleplayer routes
-        register_singleplayer_routes(app, manifests)
+        roots = {mod.MANIFEST.id: Path(mod.__file__).parent for mod in packages}
+        app.extensions["game_roots"] = roots
+        app.jinja_loader = ChoiceLoader([app.jinja_loader, game_template_loader(roots)])
+        for module in packages:
+            bp = getattr(module, "bp", None)
+            if bp is not None:
+                app.register_blueprint(bp, url_prefix=module.MANIFEST.route_prefix)
+        register_singleplayer_routes(app, get_all_games())
 
     return get_all_games()
-
-
-__all__ = [
-    'discover_games',
-    'init_games_registry',
-    'CANONICAL_GAME_ORDER',
-]

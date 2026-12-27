@@ -1,0 +1,586 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.resolve(__dirname, '..');
+const DELTA_SRC = fs.readFileSync(path.join(ROOT, 'static', 'common', 'game-delta.js'), 'utf8');
+const SDK_SRC = fs.readFileSync(path.join(ROOT, 'static', 'common', 'sdk.js'), 'utf8');
+const LOBBY_SRC = fs.readFileSync(path.join(ROOT, 'static', 'common', 'game-lobby.js'), 'utf8');
+
+function makeSnapshot(version, extra = {}) {
+    return {
+        _room_version: version,
+        status: 'playing',
+        players: ['alice', 'bob'],
+        ...extra,
+    };
+}
+
+function makeDelta(baseVersion, changes, extra = {}) {
+    return {
+        _delta: true,
+        _base_version: baseVersion,
+        changes,
+        ...extra,
+    };
+}
+
+function createEmitter() {
+    const handlers = new Map();
+    const globalHandlers = new Set();
+    return {
+        bind(event, fn) {
+            if (!handlers.has(event)) handlers.set(event, new Set());
+            handlers.get(event).add(fn);
+        },
+        unbind(event, fn) {
+            if (!event) {
+                handlers.clear();
+                return;
+            }
+            if (!fn) {
+                handlers.delete(event);
+                return;
+            }
+            const set = handlers.get(event);
+            if (set) set.delete(fn);
+        },
+        unbind_all() {
+            handlers.clear();
+            globalHandlers.clear();
+        },
+        bind_global(fn) {
+            globalHandlers.add(fn);
+        },
+        emit(event, data) {
+            const set = handlers.get(event);
+            if (set) {
+                for (const fn of [...set]) fn(data);
+            }
+            for (const fn of [...globalHandlers]) fn(event, data);
+        },
+        listenerCount() {
+            let count = globalHandlers.size;
+            for (const set of handlers.values()) count += set.size;
+            return count;
+        },
+    };
+}
+
+function createListenerTarget(extra = {}) {
+    const listeners = new Map();
+    return {
+        ...extra,
+        addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+            const set = listeners.get(type);
+            if (set) set.delete(fn);
+        },
+        dispatchEvent(type, event = {}) {
+            const set = listeners.get(type);
+            if (!set) return;
+            for (const fn of [...set]) fn(event);
+        },
+        listenerCount() {
+            let count = 0;
+            for (const set of listeners.values()) count += set.size;
+            return count;
+        },
+    };
+}
+
+function createClock() {
+    let now = 0;
+    let nextId = 1;
+    const timers = new Map();
+
+    function schedule(fn, ms, repeat) {
+        const id = nextId++;
+        const delay = Math.max(0, Number(ms) || 0);
+        timers.set(id, { id, fn, delay, repeat, nextAt: now + delay });
+        return id;
+    }
+
+    function cancel(id) {
+        timers.delete(id);
+    }
+
+    async function flush() {
+        for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+        }
+    }
+
+    async function advance(ms) {
+        const target = now + ms;
+        let guard = 0;
+        while (guard++ < 1000) {
+            let due = null;
+            for (const entry of timers.values()) {
+                if (entry.nextAt <= target && (!due || entry.nextAt < due.nextAt || (entry.nextAt === due.nextAt && entry.id < due.id))) {
+                    due = entry;
+                }
+            }
+            if (!due) break;
+            now = due.nextAt;
+            if (due.repeat) {
+                due.nextAt = now + (due.delay || 1);
+            } else {
+                timers.delete(due.id);
+            }
+            due.fn();
+            await flush();
+        }
+        now = target;
+        await flush();
+    }
+
+    return {
+        setTimeout: (fn, ms) => schedule(fn, ms, false),
+        clearTimeout: cancel,
+        setInterval: (fn, ms) => schedule(fn, ms, true),
+        clearInterval: cancel,
+        advance,
+        flush,
+        timerCount: () => timers.size,
+        now: () => now,
+    };
+}
+
+function createEnv({ pusherEnabled = true, initialState = makeSnapshot(1) } = {}) {
+    const clock = createClock();
+    const fetchCalls = [];
+    const stateQueue = [];
+    let currentServerState = initialState;
+
+    const channels = new Map();
+    const subscribed = [];
+    const unsubscribed = [];
+    const pusherInstances = [];
+
+    class FakePusher {
+        constructor(key, options) {
+            this.key = key;
+            this.options = options;
+            const conn = createEmitter();
+            conn.state = 'initialized';
+            this.connection = conn;
+            pusherInstances.push(this);
+        }
+        subscribe(name) {
+            subscribed.push(name);
+            const emitter = createEmitter();
+            const channel = { name, ...emitter };
+            channels.set(name, channel);
+            return channel;
+        }
+        unsubscribe(name) {
+            unsubscribed.push(name);
+            channels.delete(name);
+        }
+        setConnectionState(next) {
+            const prev = this.connection.state;
+            this.connection.state = next;
+            this.connection.emit('state_change', { previous: prev, current: next });
+        }
+    }
+
+    const storage = new Map();
+    const sessionStorage = {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => storage.set(k, String(v)),
+        removeItem: (k) => storage.delete(k),
+    };
+
+    const windowObj = createListenerTarget({
+        GAMEHUB_CONFIG: {
+            token: 'test-token',
+            user: { id: 1, name: 'alice' },
+            pusherKey: pusherEnabled ? 'test-pusher-key' : '',
+            pusherCluster: 'eu',
+        },
+        sessionStorage,
+        location: { href: 'http://localhost/' },
+        Pusher: pusherEnabled ? FakePusher : undefined,
+    });
+
+    const documentObj = createListenerTarget({
+        visibilityState: 'visible',
+        hidden: false,
+    });
+
+    function jsonResponse(body, status = 200) {
+        return {
+            ok: status >= 200 && status < 300,
+            status,
+            json: async () => structuredClone(body),
+        };
+    }
+
+    const fetch = async (url, options = {}) => {
+        const method = (options.method || 'GET').toUpperCase();
+        fetchCalls.push({ url, method, options });
+
+        if (url.endsWith('/state') && method === 'GET') {
+            const next = stateQueue.length > 0 ? stateQueue.shift() : currentServerState;
+            if (next instanceof Error) throw next;
+            return jsonResponse(await next);
+        }
+        if (url.endsWith('/join') && method === 'POST') {
+            return jsonResponse({ ok: true, state: currentServerState });
+        }
+        if (url.endsWith('/heartbeat') && method === 'POST') {
+            return jsonResponse({ ok: true });
+        }
+        if (url.endsWith('/leave') && method === 'POST') {
+            return jsonResponse({ ok: true });
+        }
+        if (url.endsWith('/action')) return jsonResponse({ error: 'Stale move' }, 409);
+        if (url.endsWith('/rooms')) return jsonResponse({ rooms: [currentServerState] });
+        return jsonResponse({ ok: true });
+    };
+
+    const silentConsole = {
+        log() {},
+        warn() {},
+        error() {},
+        info() {},
+        debug() {},
+    };
+
+    const context = {
+        window: windowObj,
+        document: documentObj,
+        sessionStorage,
+        fetch,
+        console: silentConsole,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        setInterval: clock.setInterval,
+        clearInterval: clock.clearInterval,
+    };
+    windowObj.fetch = fetch;
+    windowObj.document = documentObj;
+    windowObj.setTimeout = clock.setTimeout;
+    windowObj.clearTimeout = clock.clearTimeout;
+    windowObj.setInterval = clock.setInterval;
+    windowObj.clearInterval = clock.clearInterval;
+
+    vm.createContext(context);
+    vm.runInContext(DELTA_SRC, context, { filename: 'static/common/game-delta.js' });
+    vm.runInContext(LOBBY_SRC, context, { filename: 'static/common/game-lobby.js' });
+    vm.runInContext(SDK_SRC, context, { filename: 'static/common/sdk.js' });
+
+    const callsTo = (suffix, method) =>
+        fetchCalls.filter((c) => c.url.endsWith(suffix) && (!method || c.method === method));
+
+    return {
+        GameHub: windowObj.GameHub,
+        window: windowObj,
+        document: documentObj,
+        clock,
+        fetchCalls,
+        stateCalls: () => callsTo('/connect-four/ABCD/state', 'GET'),
+        heartbeatCalls: () => callsTo('/connect-four/ABCD/heartbeat', 'POST'),
+        leaveCalls: () => callsTo('/connect-four/ABCD/leave', 'POST'),
+        queueState: (payload) => stateQueue.push(payload),
+        setServerState: (payload) => { currentServerState = payload; },
+        getChannel: (name = 'connect_four-ABCD') => channels.get(name),
+        getPusher: () => pusherInstances[0] || null,
+        subscribed,
+        unsubscribed,
+    };
+}
+
+test('shared duel lobby deduplicates loads, escapes names and pauses in background', async () => {
+    const env = createEnv({ initialState: {
+        host_username: '<Host>', room_code: 'ABCD', status: 'lobby', player_count: 1
+    } });
+    const container = { querySelectorAll: () => [] };
+    const list = env.GameHub.lobby.createRoomListController({
+        routePrefix: '/battleship', container, screen: null
+    });
+    list.start();
+    list.start();
+    await Promise.all([list.load(), list.load()]);
+    assert.equal(env.fetchCalls.length, 1);
+    assert.equal(env.fetchCalls[0].url, '/battleship/rooms');
+    assert.equal(env.fetchCalls[0].options.headers['X-Auth-Token'], 'test-token');
+    assert.match(container.innerHTML, /&lt;Host&gt;/);
+    assert.match(container.innerHTML, /BEITRETEN/);
+    env.document.hidden = true;
+    env.document.dispatchEvent('visibilitychange');
+    await env.clock.advance(9000);
+    assert.equal(env.fetchCalls.length, 1);
+    env.document.hidden = false;
+    env.document.dispatchEvent('visibilitychange');
+    await env.clock.flush();
+    assert.equal(env.fetchCalls.length, 2);
+    list.stop();
+    assert.equal(env.clock.timerCount(), 0);
+    assert.equal(env.document.listenerCount() + env.window.listenerCount(), 0);
+});
+
+test('a stale action triggers recovery without replaying the move', async () => {
+    const env = createEnv();
+    const mp = env.GameHub.multiplayer('connect_four');
+    const versions = [];
+    await mp.watchRoom('ABCD', state => versions.push(state._room_version));
+    env.setServerState(makeSnapshot(2));
+    const reply = await mp.action('ABCD', 'drop_disc', {col: 2});
+    await env.clock.flush();
+    assert.equal(reply.error, 'Stale move');
+    assert.deepEqual(versions, [1, 2]);
+    assert.equal(env.fetchCalls.filter(c => c.url.endsWith('/action')).length, 1);
+});
+
+test('hidden tabs pause polling and refresh on return', async () => {
+    const env = createEnv();
+    const mp = env.GameHub.multiplayer('connect_four');
+    await mp.watchRoom('ABCD', () => {});
+    env.document.hidden = true;
+    await env.clock.advance(30000);
+    assert.equal(env.stateCalls().length, 1);
+    assert.equal(env.heartbeatCalls().length, 3);
+    env.document.hidden = false;
+    env.document.dispatchEvent('visibilitychange');
+    assert.equal(env.stateCalls().length, 2);
+});
+
+test('late HTTP snapshots cannot overwrite newer events or render after leave', async () => {
+    for (const leave of [true, false]) {
+        const env = createEnv();
+        const mp = env.GameHub.multiplayer('connect_four');
+        let resolve;
+        env.queueState(new Promise(done => { resolve = done; }));
+        const versions = [];
+        const loading = mp.watchRoom('ABCD', s => versions.push(s._room_version));
+        await env.clock.advance(9000);
+        assert.equal(env.stateCalls().length, 1);
+        if (leave) await mp.leaveRoom('ABCD');
+        else env.getChannel().emit('state-update', makeSnapshot(5));
+        resolve(makeSnapshot(3));
+        await loading;
+        assert.deepEqual(versions, leave ? [] : [5]);
+    }
+});
+
+test('watchRoom starts heartbeat, subscribes Pusher, fetches /state immediately, and renders', async () => {
+    const env = createEnv({ initialState: makeSnapshot(1, { status: 'waiting', players: ['alice'] }) });
+    const mp = env.GameHub.multiplayer('connect_four');
+    const rendered = [];
+
+    await mp.joinRoom('ABCD');
+    env.setServerState(makeSnapshot(2, { status: 'playing', players: ['alice', 'bob'] }));
+
+    mp.watchRoom('ABCD', (state) => rendered.push(structuredClone(state)));
+    await env.clock.flush();
+
+    assert.equal(env.heartbeatCalls().length, 1);
+    assert.deepEqual(env.subscribed, ['connect_four-ABCD']);
+    assert.equal(env.stateCalls().length, 1);
+    assert.equal(rendered.length, 1);
+    assert.deepEqual(rendered[0], makeSnapshot(2, { status: 'playing', players: ['alice', 'bob'] }));
+});
+
+test('polls every 3000ms when offline (Pusher unavailable)', async () => {
+    const env = createEnv({ pusherEnabled: false, initialState: makeSnapshot(1) });
+    const mp = env.GameHub.multiplayer('connect_four');
+    const rendered = [];
+
+    await mp.joinRoom('ABCD');
+    mp.watchRoom('ABCD', (state) => rendered.push(structuredClone(state)));
+    await env.clock.flush();
+
+    assert.equal(env.stateCalls().length, 1);
+
+    await env.clock.advance(2999);
+    assert.equal(env.stateCalls().length, 1);
+
+    await env.clock.advance(1);
+    assert.equal(env.stateCalls().length, 2);
+
+    env.setServerState(makeSnapshot(2));
+    await env.clock.advance(3000);
+    assert.equal(env.stateCalls().length, 3);
+    assert.equal(rendered.at(-1)._room_version, 2);
+});
+
+test('refreshes on pusher:subscription_succeeded and switches polling from 3000ms to 30000ms', async () => {
+    const env = createEnv({ initialState: makeSnapshot(1) });
+    const mp = env.GameHub.multiplayer('connect_four');
+
+    await mp.joinRoom('ABCD');
+    mp.watchRoom('ABCD', () => {});
+    await env.clock.flush();
+
+    const channel = env.getChannel();
+    assert.ok(channel, 'expected Pusher channel connect_four-ABCD');
+    assert.equal(env.stateCalls().length, 1);
+
+    // Still unsubscribed -> polls at 3000ms
+    await env.clock.advance(3000);
+    assert.equal(env.stateCalls().length, 2);
+
+    // Subscription succeeds -> immediate refresh
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+    assert.equal(env.stateCalls().length, 3);
+
+    // Now polls every 30000ms instead of 3000ms
+    await env.clock.advance(29999);
+    assert.equal(env.stateCalls().length, 3);
+
+    await env.clock.advance(1);
+    assert.equal(env.stateCalls().length, 4);
+});
+
+test('falls back to 3000ms polling on Pusher subscription error or disconnect', async () => {
+    const env = createEnv({ initialState: makeSnapshot(1) });
+    const mp = env.GameHub.multiplayer('connect_four');
+
+    await mp.joinRoom('ABCD');
+    mp.watchRoom('ABCD', () => {});
+    await env.clock.flush();
+
+    const channel = env.getChannel();
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+    const afterSubscribe = env.stateCalls().length;
+
+    channel.emit('pusher:subscription_error', { status: 500 });
+    await env.clock.flush();
+
+    await env.clock.advance(3000);
+    assert.ok(env.stateCalls().length > afterSubscribe, 'expected fallback poll within 3000ms after subscription error');
+
+    // Recover via re-subscribe, then verify disconnect also falls back to 3000ms
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+    const afterRecover = env.stateCalls().length;
+
+    env.getPusher().setConnectionState('disconnected');
+    await env.clock.flush();
+
+    await env.clock.advance(3000);
+    assert.ok(env.stateCalls().length > afterRecover, 'expected fallback poll within 3000ms after disconnect');
+});
+
+test('ignores stale or duplicate full Pusher state-update snapshots', async () => {
+    const env = createEnv({ initialState: makeSnapshot(5) });
+    const mp = env.GameHub.multiplayer('connect_four');
+    const rendered = [];
+
+    await mp.joinRoom('ABCD');
+    mp.watchRoom('ABCD', (state) => rendered.push(structuredClone(state)));
+    await env.clock.flush();
+
+    const channel = env.getChannel();
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+    rendered.length = 0;
+
+    channel.emit('state-update', makeSnapshot(4, { status: 'waiting' }));
+    channel.emit('state-update', makeSnapshot(5, { status: 'waiting' }));
+    await env.clock.flush();
+    assert.equal(rendered.length, 0);
+
+    channel.emit('state-update', makeSnapshot(6, { status: 'finished' }));
+    await env.clock.flush();
+    assert.equal(rendered.length, 1);
+    assert.equal(rendered[0]._room_version, 6);
+    assert.equal(rendered[0].status, 'finished');
+});
+
+test('applies in-order Pusher delta updates without refetching /state', async () => {
+    const env = createEnv({ initialState: makeSnapshot(2, { status: 'waiting', players: ['alice'] }) });
+    const mp = env.GameHub.multiplayer('connect_four');
+    const rendered = [];
+
+    await mp.joinRoom('ABCD');
+    mp.watchRoom('ABCD', (state) => rendered.push(structuredClone(state)));
+    await env.clock.flush();
+
+    const channel = env.getChannel();
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+    const fetchesBefore = env.stateCalls().length;
+
+    channel.emit('state-update', makeDelta(2, {
+        _room_version: 3,
+        status: 'playing',
+        players: ['alice', 'bob'],
+    }));
+    await env.clock.flush();
+
+    assert.equal(env.stateCalls().length, fetchesBefore);
+    assert.deepEqual(rendered.at(-1), makeSnapshot(3, { status: 'playing', players: ['alice', 'bob'] }));
+});
+
+test('recovers from delta version gaps by refetching /state', async () => {
+    const env = createEnv({ initialState: makeSnapshot(2, { status: 'playing', players: ['alice', 'bob'] }) });
+    const mp = env.GameHub.multiplayer('connect_four');
+    const rendered = [];
+
+    await mp.joinRoom('ABCD');
+    mp.watchRoom('ABCD', (state) => rendered.push(structuredClone(state)));
+    await env.clock.flush();
+
+    const channel = env.getChannel();
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+    const fetchesBefore = env.stateCalls().length;
+    rendered.length = 0;
+
+    // Missing version 3 -> _base_version 4 does not match current version 2
+    env.queueState(makeSnapshot(5, { status: 'finished', players: ['alice', 'bob'] }));
+    channel.emit('state-update', makeDelta(4, {
+        _room_version: 5,
+        status: 'finished',
+    }));
+    await env.clock.flush();
+
+    assert.equal(env.stateCalls().length, fetchesBefore + 1);
+    assert.equal(rendered.length, 1);
+    assert.deepEqual(rendered[0], makeSnapshot(5, { status: 'finished', players: ['alice', 'bob'] }));
+});
+
+test('leaveRoom stops heartbeat, polling, Pusher subscription, and cleans up listeners', async () => {
+    const env = createEnv({ initialState: makeSnapshot(1) });
+    const windowListenersBefore = env.window.listenerCount();
+    const docListenersBefore = env.document.listenerCount();
+    const mp = env.GameHub.multiplayer('connect_four');
+
+    await mp.joinRoom('ABCD');
+    mp.watchRoom('ABCD', () => {});
+    await env.clock.flush();
+
+    const channel = env.getChannel();
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+
+    await mp.leaveRoom('ABCD');
+    await env.clock.flush();
+
+    assert.equal(env.leaveCalls().length, 1);
+    assert.deepEqual(env.unsubscribed, ['connect_four-ABCD']);
+    assert.equal(env.window.listenerCount(), windowListenersBefore);
+    assert.equal(env.document.listenerCount(), docListenersBefore);
+
+    const stateAfterLeave = env.stateCalls().length;
+    const heartbeatAfterLeave = env.heartbeatCalls().length;
+
+    env.window.dispatchEvent('online');
+    env.document.dispatchEvent('visibilitychange');
+    await env.clock.advance(60000);
+
+    assert.equal(env.stateCalls().length, stateAfterLeave);
+    assert.equal(env.heartbeatCalls().length, heartbeatAfterLeave);
+});

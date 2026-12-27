@@ -77,6 +77,19 @@
             let activeHeartbeatInterval = null;
             let activePusherChannel = null;
             let currentState = null;
+            let watcher = null;
+
+            function requestOptions() {
+                // A stalled connection must not block all subsequent refreshes.
+                return window.AbortSignal?.timeout ? { signal: window.AbortSignal.timeout(10000) } : {};
+            }
+
+            function unsubscribe() {
+                if (!activePusherChannel) return;
+                activePusherChannel.unbind_all();
+                window.pusherClient.unsubscribe(activePusherChannel.name);
+                activePusherChannel = null;
+            }
 
             return {
                 getPrefix: function () {
@@ -117,12 +130,7 @@
                 },
 
                 leaveRoom: function (roomCode) {
-                    this.stopHeartbeat();
-                    if (activePusherChannel && window.pusherClient) {
-                        try {
-                            window.pusherClient.unsubscribe(activePusherChannel.name);
-                        } catch (e) { }
-                    }
+                    this.stopWatching();
                     return GameHub.auth.fetch(`${prefix}/${roomCode}/leave`, { method: 'POST' })
                         .then(res => res.json());
                 },
@@ -131,154 +139,170 @@
                  * Dispatches an action to POST /<prefix>/<roomCode>/action
                  */
                 action: function (roomCode, actionName, payload) {
-                    payload = payload || {};
-                    payload.action = actionName;
+                    const session = watcher;
                     return GameHub.auth.fetch(`${prefix}/${roomCode}/action`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload)
-                    }).then(res => res.json())
-                    .then(res => {
-                        if (res && res.state) {
-                            currentState = res.state;
+                        body: JSON.stringify({ ...payload, action: actionName })
+                    }).then(async response => {
+                        const reply = await response.json();
+                        if (session !== watcher) return { error: 'Raum gewechselt' };
+                        if (response.status === 409 && session) session.refresh();
+                        if (reply.state) {
+                            if (session && reply.state._room_version < currentState?._room_version) {
+                                reply.state = currentState;
+                            } else {
+                                currentState = reply.state;
+                            }
                         }
-                        return res;
+                        return reply;
                     });
                 },
 
-                /**
-                 * Subscribes to Pusher game channel with automatic delta state patcher and console logging.
-                 */
+                // Keep the low-level subscription API available to custom games.
                 subscribe: function (roomCode, onStateUpdate, onExtraEvent) {
-                    if (!window.Pusher || !window.GAMEHUB_CONFIG || !window.GAMEHUB_CONFIG.pusherKey) {
-                        console.warn('[GameHubSDK] Pusher client not configured.');
-                        return null;
-                    }
-
+                    const config = window.GAMEHUB_CONFIG;
+                    if (!window.Pusher || !config?.pusherKey) return null;
                     if (!window.pusherClient) {
-                        const token = GameHub.auth.getToken();
-                        window.pusherClient = new window.Pusher(window.GAMEHUB_CONFIG.pusherKey, {
-                            cluster: window.GAMEHUB_CONFIG.pusherCluster || 'eu',
+                        window.pusherClient = new window.Pusher(config.pusherKey, {
+                            cluster: config.pusherCluster || 'eu',
                             channelAuthorization: {
                                 endpoint: '/pusher/auth',
-                                headersProvider: function () {
-                                    const t = GameHub.auth.getToken();
-                                    return t ? { 'X-Auth-Token': t } : {};
+                                headersProvider() {
+                                    const token = GameHub.auth.getToken();
+                                    return token ? { 'X-Auth-Token': token } : {};
                                 }
-                            },
-                            authEndpoint: '/pusher/auth',
-                            auth: {
-                                headers: token ? { 'X-Auth-Token': token } : {}
                             }
                         });
-
-                        window.pusherClient.connection.bind('state_change', function (states) {
-                            console.log(
-                                '%c[GameHub Pusher Connection]',
-                                'color: #38d9a9; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;',
-                                states.current
-                            );
-                        });
                     }
-
-                    if (activePusherChannel) {
-                        try {
-                            activePusherChannel.unbind_all();
-                            if (window.pusherClient) {
-                                window.pusherClient.unsubscribe(activePusherChannel.name);
-                            }
-                        } catch (e) { }
-                        activePusherChannel = null;
-                    }
-
-                    // Target authoritative state broadcast channel: <gameId>-<roomCode>
-                    const channelName = `${gameId}-${roomCode}`;
-                    console.log(
-                        '%c[GameHub Pusher Subscribing]',
-                        'color: #ffd43b; font-weight: bold; background: #2a2200; padding: 2px 6px; border-radius: 3px;',
-                        channelName
-                    );
-
-                    const channel = window.pusherClient.subscribe(channelName);
+                    unsubscribe();
+                    const channel = window.pusherClient.subscribe(`${gameId}-${roomCode}`);
                     activePusherChannel = channel;
-
-                    channel.bind('pusher:subscription_succeeded', function () {
-                        console.log(
-                            '%c[GameHub Pusher Verbunden] 🚀',
-                            'color: #51cf66; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;',
-                            channelName
-                        );
-                    });
-
-                    channel.bind('pusher:subscription_error', function (err) {
-                        console.warn('[GameHub Pusher Subscription Error]', channelName, err);
-                    });
-
-                    const handleIncomingState = (eventName, payload) => {
-                        console.log(
-                            '%c[GameHub Pusher Event]',
-                            'color: #74c0fc; font-weight: bold; background: #0c2438; padding: 2px 6px; border-radius: 3px;',
-                            eventName,
-                            payload
-                        );
-
-                        if (payload && payload._delta) {
-                            if (window.GameDelta && typeof window.GameDelta.apply === 'function') {
-                                currentState = window.GameDelta.apply(currentState || {}, payload);
-                            } else if (typeof window.applyStateDelta === 'function') {
-                                currentState = window.applyStateDelta(currentState || {}, payload);
-                            } else {
-                                currentState = currentState || {};
-                                if (payload.changes && typeof payload.changes === 'object') {
-                                    for (let k in payload.changes) {
-                                        if (payload.changes.hasOwnProperty(k)) {
-                                            currentState[k] = payload.changes[k];
-                                        }
-                                    }
-                                }
-                            }
-                        } else if (payload) {
+                    const events = ['state-update', 'delta-state', 'full-state'];
+                    const receive = payload => {
+                        if (!payload || channel !== activePusherChannel) return;
+                        const version = payload._delta ? payload.changes?._room_version : payload._room_version;
+                        if (version <= currentState?._room_version) return;
+                        if (payload._delta && watcher && (!currentState ||
+                            payload._base_version !== currentState._room_version)) {
+                            watcher.refresh();
+                            return;
+                        }
+                        if (payload._delta) {
+                            const apply = window.GameDelta?.apply || window.applyStateDelta;
+                            currentState = apply ? apply({ ...currentState }, payload)
+                                : { ...currentState, ...payload.changes };
+                        } else {
                             currentState = payload;
                         }
-                        if (typeof onStateUpdate === 'function') {
-                            onStateUpdate(currentState, payload);
-                        }
+                        if (onStateUpdate) onStateUpdate(currentState, payload);
                     };
-
-                    channel.bind('state-update', function (payload) {
-                        handleIncomingState('state-update', payload);
-                    });
-
-                    channel.bind('delta-state', function (payload) {
-                        handleIncomingState('delta-state', payload);
-                    });
-
-                    channel.bind('full-state', function (payload) {
-                        handleIncomingState('full-state', payload);
-                    });
-
-                    if (typeof onExtraEvent === 'function') {
-                        channel.bind_global(function (eventName, data) {
-                            if (!['state-update', 'delta-state', 'full-state', 'pusher:subscription_succeeded', 'pusher:subscription_error'].includes(eventName)) {
-                                console.log(
-                                    '%c[GameHub Pusher Extra Event]',
-                                    'color: #ff922b; font-weight: bold; background: #2b1704; padding: 2px 6px; border-radius: 3px;',
-                                    eventName,
-                                    data
-                                );
-                                onExtraEvent(eventName, data);
-                            }
+                    events.forEach(event => channel.bind(event, receive));
+                    if (onExtraEvent) {
+                        channel.bind_global((event, data) => {
+                            if (!events.includes(event) && !event.startsWith('pusher:')) onExtraEvent(event, data);
                         });
                     }
-
                     return channel;
+                },
+
+                // Own all timers and listeners for one room. No move is ever retried.
+                watchRoom: function (roomCode, render, onExtraEvent) {
+                    this.stopWatching();
+                    let timer, channel, connection;
+                    let busy = false, pending = false, subscribed = false;
+                    const session = { refresh, stop };
+                    watcher = session;
+
+                    async function refresh() {
+                        if (watcher !== session || document.hidden) return;
+                        if (busy) {
+                            pending = true;
+                            return;
+                        }
+                        busy = true;
+                        try {
+                            const response = await GameHub.auth.fetch(`${prefix}/${roomCode}/state`, {
+                                cache: 'no-store', ...requestOptions()
+                            });
+                            if (!response.ok) return;
+                            const state = await response.json();
+                            if (watcher !== session || state.error || state._room_version <= currentState?._room_version) return;
+                            currentState = state;
+                            render(state);
+                        } catch (error) {
+                            console.warn('[GameHub] Room refresh failed', error);
+                        } finally {
+                            busy = false;
+                            if (pending) {
+                                pending = false;
+                                refresh();
+                            }
+                        }
+                    }
+
+                    function schedule(live) {
+                        subscribed = live;
+                        clearInterval(timer);
+                        timer = setInterval(() => {
+                            if (!busy) refresh();
+                        }, live ? 30000 : 3000);
+                    }
+                    function connectionChanged({ current }) {
+                        if (current !== 'connected' && subscribed) schedule(false);
+                    }
+                    function stop() {
+                        clearInterval(timer);
+                        connection?.unbind('state_change', connectionChanged);
+                        document.removeEventListener('visibilitychange', refresh);
+                        window.removeEventListener('online', refresh);
+                    }
+
+                    this.startHeartbeat(roomCode);
+                    schedule(false);
+                    document.addEventListener('visibilitychange', refresh);
+                    window.addEventListener('online', refresh);
+                    try {
+                        channel = this.subscribe(roomCode, render, onExtraEvent);
+                        if (channel) {
+                            connection = window.pusherClient.connection;
+                            connection.bind('state_change', connectionChanged);
+                            channel.bind('pusher:subscription_succeeded', () => {
+                                schedule(true);
+                                refresh();
+                            });
+                            channel.bind('pusher:subscription_error', () => schedule(false));
+                        }
+                    } catch (error) {
+                        console.warn('[GameHub] Using polling', error);
+                    }
+                    return refresh();
+                },
+
+                stopWatching: function () {
+                    watcher?.stop();
+                    watcher = null;
+                    this.stopHeartbeat();
+                    unsubscribe();
+                    currentState = null;
                 },
 
                 startHeartbeat: function (roomCode, intervalMs) {
                     this.stopHeartbeat();
                     const interval = intervalMs || 15000;
-                    const sendHeartbeat = () => {
-                        GameHub.auth.fetch(`${prefix}/${roomCode}/heartbeat`, { method: 'POST' }).catch(() => { });
+                    let sending = false;
+                    const sendHeartbeat = async () => {
+                        if (sending) return;
+                        sending = true;
+                        try {
+                            await GameHub.auth.fetch(`${prefix}/${roomCode}/heartbeat`, {
+                                method: 'POST', ...requestOptions()
+                            });
+                        } catch {
+                            // Keep the next scheduled attempt after network loss.
+                        } finally {
+                            sending = false;
+                        }
                     };
                     sendHeartbeat();
                     activeHeartbeatInterval = setInterval(sendHeartbeat, interval);

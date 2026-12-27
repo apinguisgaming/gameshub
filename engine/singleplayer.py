@@ -3,8 +3,7 @@
 Registers standard game routes, aliases, and templates dynamically, eliminating
 repetitive boilerplate functions in flask_app.py.
 """
-import os
-from typing import List, Optional, Union
+from typing import List, Optional
 from flask import Flask, render_template
 from apps.auth.decorators import login_required
 from engine.registry import GameManifest, get_all_games
@@ -17,10 +16,10 @@ def register_singleplayer_routes(app: Flask, manifests: Optional[List[GameManife
     where game_type == 'singleplayer'.
     """
     if manifests is None:
-        manifests = [g for g in get_all_games() if g.game_type == 'singleplayer']
+        manifests = get_all_games()
 
     for manifest in manifests:
-        if not manifest.route_prefix:
+        if manifest.game_type != 'singleplayer' or not manifest.route_prefix:
             continue
 
         _register_single_game(app, manifest)

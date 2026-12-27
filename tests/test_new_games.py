@@ -1,8 +1,8 @@
 """Automated tests for 4-Gewinnt (Connect Four) and Schiffe Versenken (Battleship)."""
 import unittest
 from flask_app import app
-from games.connect_four import logic as c4_logic
-from games.battleship import logic as bs_logic
+from games.multiplayer.connect_four import logic as c4_logic
+from games.multiplayer.battleship import logic as bs_logic
 
 
 class NewGamesTestSuite(unittest.TestCase):
@@ -120,6 +120,7 @@ class NewGamesTestSuite(unittest.TestCase):
         state['energy']['Player1'] = 7
         target_cell = fleet_2[0]['coords'][0]
         success, msg, res = bs_logic.execute_ability(state, 'Player1', target_cell[0], target_cell[1], direction='H')
+        self.assertTrue(success, msg)
         hit_count = sum(1 for s in res['shots'] if s['result'] in ('hit', 'sunk'))
         self.assertEqual(state['energy']['Player1'], 7 - 5 + hit_count)
 
@@ -132,8 +133,16 @@ class NewGamesTestSuite(unittest.TestCase):
         # Switch to Player2 and test Sonar
         state['turn'] = 'Player2'
         state['energy']['Player2'] = 5
+        # Sonar requires a previous shot on the opponent's board.
         success, msg, res = bs_logic.execute_ability(state, 'Player2', 3, 3)
-        self.assertTrue(success)
+        self.assertFalse(success)
+        self.assertEqual(state['energy']['Player2'], 5)
+        success, msg, _ = bs_logic.fire_shot(state, 'Player2', 3, 3)
+        self.assertTrue(success, msg)
+        state['turn'] = 'Player2'
+        state['energy']['Player2'] = 5
+        success, msg, res = bs_logic.execute_ability(state, 'Player2', 3, 3)
+        self.assertTrue(success, msg)
         self.assertEqual(state['energy']['Player2'], 2)  # 5 - 3 cost
         self.assertIn('count', res['sonar'])
         # Sonar result should only be in safe state for Player2

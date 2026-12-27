@@ -129,6 +129,10 @@ class BroadcastTracker:
             if delta is None:
                 return None, False
 
+            # Each worker has its own cache, which may be several commits behind.
+            if '_room_version' in prev:
+                delta['_base_version'] = prev['_room_version']
+
             # Update cached snapshot only when changed
             self._cache[key] = copy.deepcopy(current_safe_state)
             return delta, True
