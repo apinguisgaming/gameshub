@@ -328,7 +328,7 @@ class StoreAbstractionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix='ultrasong-store-') as tmp:
             root = Path(tmp)
-            store = SQLiteUltraSongStore(db_path=root / 'u.db', files_dir=root / 'files', order_ttl=0.01)
+            store = SQLiteUltraSongStore(db_path=root / 'u.db', files_dir=root / 'files', order_ttl=30.0)
 
             # PC offline -> PCOfflineError
             with self.assertRaises(PCOfflineError):

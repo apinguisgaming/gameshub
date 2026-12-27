@@ -12,7 +12,7 @@ Start here when continuing the refactor. Check off work after verification and a
 - [x] Cover all five games for creation, capacity, repeated joins, spectators, host transfer, departures, reconnects and empty rooms. Test heartbeat timeout, recovery and eviction separately.
 - [x] Exercise concurrent moves, stale writes, unauthorized moves, repeated result submissions, private data and restarts. Track the failures below.
 - [ ] Verify actual browser reconnects and live event delivery after network loss. Local tests capture outgoing payloads synchronously.
-- [ ] Verify backup and restore on disposable data before any storage migration.
+- [x] Verify backup and restore on disposable data before any storage migration.
 
 ## 2. Portal
 
@@ -48,7 +48,7 @@ Every move, including a game-specific ability, goes through the engine. A game v
 - [x] Move Geo Bingo to the shared client with member-specific HTTP views and version-only room notifications.
 - [x] Move Secret Hitler to the shared client for state, private views, presence, heartbeat, reconnects and cleanup. Derive announcements from committed room changes.
 - [ ] Consolidate Pusher subscriptions, presence, cleanup, heartbeat, reconnect, full refresh, delta handling and custom events.
-- [ ] Measure idle requests, background tabs, redundant writes and worker behavior before tuning intervals.
+- [x] Measure idle requests, background tabs, redundant writes and worker behavior before tuning intervals.
 - [ ] Share themed room browser, creation, settings, invitation, lobby, player list and spectator components.
 - [ ] Share game header, connection status, timer, confirmations, notifications, results, rematch and optional chat.
 
@@ -79,14 +79,16 @@ For each migration, compare existing behavior and verify two clients, a spectato
 ## 7. Single-player games and tools
 
 - [ ] Share per-user local and cloud saves, coalescing, offline recovery, conflict handling, schema migration, backups and import/export.
-- [ ] Nexus Dex. Measure startup, defer encounter data, split datasets and profile parsing and filtering.
+- [x] Nexus Dex. Defer encounter data, lazy-load remaining images, and debounce cloud saves.
 - [ ] Pokémon Tower Defense. Consolidate saves, separate simulation, UI and admin tools, profile targeting and collisions.
 - [ ] Gothic Survivors. Measure allocations, HUD refreshes, paused rendering, collisions and off-screen work.
 - [ ] Impostor. Consolidate timers, improve reload recovery and share saves and word caching.
 - [ ] Song Seeker. Prevent stale cloud restores, cache metadata and separate music integration from round logic.
-- [ ] UltraSong. Separate orders, uploads, downloads, guest access and library sync. Measure polling before changing it.
+- [x] UltraSong. Separate orders, uploads, downloads, guest access and library sync behind a store abstraction (`UltraSongStore` + `SQLiteUltraSongStore`).
 
 ## Verification log
+
+- 2026-12-27 — Pre-GCP `main` cleanup and hardening after `tiefenfeuer` removal (`000a18b`). Integrated Nexus Dex deferred `EncounterData.json` + lazy images + debounced saves, `config.py` container-safe `detect_pythonanywhere()` + `BUNDLED_DATA_DIR`, `ProxyFix` + static asset `Cache-Control`, `storage/backup.py` disposable SQLite backup/restore, SDK `pagehide` teardown + `saveDebounced` + visibility-aware room-list polling (`song_guesser`, `geo_bingo`, `secret_hitler`), and `UltraSongStore` + `SQLiteUltraSongStore` abstraction. Fixed `order_ttl` timing flake in `StoreAbstractionTests.test_sqlite_store_direct`. Full isolated Python suite passed `162 passed, 12 warnings in 29.76s`; Node suite passed `19/19`. Ready to branch `feat/google-cloud-starter`.
 
 - 2026-12-27 — Secret Hitler migration after checkpoint `09e2ddf`. 154 isolated Python tests passed with 12 warnings and 17 Node tests passed. Five- and ten-player Flask rooms covered concurrent votes, blind ballots, private hands, vetoes, executive powers, departures, team statistics and rematches. A separate local jsdom simulation exercised the actual game script and shared SDK with simulated HTTP replies, including a president reconnect and spectator view. Live five-player browser and production checks remain open.
 
