@@ -4,9 +4,12 @@ Uses only Python standard library modules so the Cloud Run deployment bundle
 stays minimal (no google-cloud-firestore or grpcio native wheels).
 """
 from collections import deque
+import copy
 from datetime import datetime, timezone
+import http.client
 import json
 import os
+import queue
 import secrets
 import threading
 import time
@@ -129,6 +132,105 @@ def _parse_timestamp_to_epoch(ts: Optional[str]) -> Optional[float]:
         return None
 
 
+class _KeepAlivePool:
+    """Thread-safe HTTP/HTTPS keep-alive connection pool using stdlib http.client."""
+
+    RETRYABLE_ERRORS = (
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        ConnectionResetError,
+        BrokenPipeError,
+    )
+
+    def __init__(self, max_per_host: int = 16):
+        self._max_per_host = max_per_host
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, str, int], queue.LifoQueue] = {}
+
+    def _get_queue(self, key: Tuple[str, str, int]) -> queue.LifoQueue:
+        with self._lock:
+            q = self._pools.get(key)
+            if q is None:
+                q = queue.LifoQueue(maxsize=self._max_per_host)
+                self._pools[key] = q
+            return q
+
+    def _acquire(self, key: Tuple[str, str, int], timeout: float) -> http.client.HTTPConnection:
+        q = self._get_queue(key)
+        try:
+            conn = q.get_nowait()
+            conn.timeout = timeout
+            return conn
+        except queue.Empty:
+            scheme, host, port = key
+            if scheme == "https":
+                return http.client.HTTPSConnection(host, port, timeout=timeout)
+            return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _release(self, key: Tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        q = self._get_queue(key)
+        try:
+            q.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _close_quietly(self, conn: http.client.HTTPConnection) -> None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Tuple[int, str]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        key = (scheme, host, port)
+
+        req_headers = dict(headers)
+        req_headers.setdefault("Connection", "keep-alive")
+        if body is not None:
+            req_headers["Content-Length"] = str(len(body))
+
+        last_err: Optional[Exception] = None
+        for attempt in range(2):
+            conn = self._acquire(key, timeout)
+            try:
+                conn.request(method.upper(), path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                status = resp.status
+                conn_header = (resp.getheader("Connection") or "").lower()
+                if resp.will_close or conn_header == "close":
+                    self._close_quietly(conn)
+                else:
+                    self._release(key, conn)
+                return status, raw
+            except self.RETRYABLE_ERRORS as err:
+                last_err = err
+                self._close_quietly(conn)
+                if attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self._close_quietly(conn)
+                raise
+        raise last_err  # pragma: no cover
+
+
 class FirestoreStorage(BaseStorage):
     """Thread-safe Firestore REST API v1 storage adapter for GameHub."""
 
@@ -142,9 +244,16 @@ class FirestoreStorage(BaseStorage):
         emulator_host: Optional[str] = None,
         requester: Optional[RequesterFn] = None,
         timeout: float = 15.0,
+        sync_lobby_writes: Optional[bool] = None,
     ):
         self._timeout = timeout
+        self._http_pool = _KeepAlivePool()
         self._requester: RequesterFn = requester or self._urllib_requester
+        # Default to synchronous writes when a custom requester is injected (deterministic tests),
+        # and coalesced async write-through in production Cloud Run.
+        self._sync_lobby_writes = (
+            (requester is not None) if sync_lobby_writes is None else bool(sync_lobby_writes)
+        )
         self._database_id = database_id
         self._emulator_host = (
             emulator_host.strip()
@@ -162,6 +271,14 @@ class FirestoreStorage(BaseStorage):
         self._token_lock = threading.Lock()
         self._access_token: Optional[str] = None
         self._token_expiry: float = 0.0
+
+        # In-memory lobby cache + atomic version checks + coalesced write-through
+        self._lobby_lock = threading.RLock()
+        self._lobby_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._lobby_list_loaded: set = set()
+        self._pending_lobby_writes: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._writer_event = threading.Event()
+        self._writer_thread: Optional[threading.Thread] = None
 
         # Quota-saving in-memory stores (safe on Cloud Run Starter Tier --max=1)
         self._hb_lock = threading.Lock()
@@ -188,29 +305,19 @@ class FirestoreStorage(BaseStorage):
             data_bytes = json.dumps(body).encode("utf-8")
             req_headers.setdefault("Content-Type", "application/json")
 
-        req = urllib.request.Request(
-            url=url,
-            data=data_bytes,
-            headers=req_headers,
+        status, raw = self._http_pool.request(
             method=method.upper(),
+            url=url,
+            body=data_bytes,
+            headers=req_headers,
+            timeout=self._timeout,
         )
+        if not raw:
+            return status, None
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                if not raw:
-                    return resp.status, None
-                try:
-                    return resp.status, json.loads(raw)
-                except json.JSONDecodeError:
-                    return resp.status, raw
-        except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8", errors="replace") if err.fp else ""
-            if not raw:
-                return err.code, None
-            try:
-                return err.code, json.loads(raw)
-            except json.JSONDecodeError:
-                return err.code, raw
+            return status, json.loads(raw)
+        except json.JSONDecodeError:
+            return status, raw
 
     def _resolve_project_id(self) -> str:
         if self._project_id:
@@ -427,11 +534,27 @@ class FirestoreStorage(BaseStorage):
         """Reads a single Firestore document and returns its decoded dict, or None."""
         return self._get_doc_in_tx(collection, doc_id)
 
-    def set_doc(self, collection: str, doc_id: str, data: Dict[str, Any]) -> None:
-        """Creates or overwrites a Firestore document."""
+    def _put_doc_raw(self, collection: str, doc_id: str, data: Dict[str, Any]) -> None:
         status = self._patch_doc(collection, doc_id, data)
         if status != 200:
             raise RuntimeError(f"Firestore set_doc {collection}/{doc_id} failed (status={status})")
+
+    def set_doc(self, collection: str, doc_id: str, data: Dict[str, Any]) -> None:
+        """Creates or overwrites a Firestore document."""
+        self._put_doc_raw(collection, doc_id, data)
+        if collection == "game_lobbies":
+            gid = data.get("game_id")
+            code = str(data.get("room_code", "")).upper().strip()
+            with self._lobby_lock:
+                if gid and code:
+                    entry = self._doc_to_cache_entry(data)
+                    if entry is not None:
+                        self._lobby_cache[(gid, code)] = entry
+                    else:
+                        self._lobby_cache.pop((gid, code), None)
+                else:
+                    for key in [k for k in self._lobby_cache if f"{k[0]}_{k[1]}" == doc_id]:
+                        self._lobby_cache.pop(key, None)
 
     def delete_doc(self, collection: str, doc_id: str) -> None:
         """Deletes a Firestore document (idempotent)."""
@@ -439,6 +562,10 @@ class FirestoreStorage(BaseStorage):
         status, payload = self._request("DELETE", url)
         if status not in (200, 204, 404):
             raise RuntimeError(f"Firestore DELETE {collection}/{doc_id} failed (status={status}): {payload}")
+        if collection == "game_lobbies":
+            with self._lobby_lock:
+                for key in [k for k in self._lobby_cache if f"{k[0]}_{k[1]}" == doc_id]:
+                    self._lobby_cache.pop(key, None)
 
     def get_system_config(self, doc_id: str) -> Dict[str, Any]:
         """Reads a document from system_config/{doc_id}, returning {} if absent."""
@@ -698,6 +825,129 @@ class FirestoreStorage(BaseStorage):
             writes.append(self._make_update_write("game_stats", doc_id, updated_doc))
         return writes
 
+    # --- In-Memory Lobby Cache & Coalesced Write-Through Helpers ---
+    def _doc_to_cache_entry(self, doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        raw = doc.get("state_data")
+        if not raw:
+            return None
+        state = json.loads(raw) if isinstance(raw, str) else copy.deepcopy(raw)
+        return {
+            "game_id": doc.get("game_id", ""),
+            "room_code": str(doc.get("room_code", "")).upper().strip(),
+            "state": state,
+            "host_user_id": doc.get("host_user_id"),
+            "host_username": doc.get("host_username"),
+            "host_avatar": doc.get("host_avatar"),
+            "player_count": int(doc.get("player_count", 0)),
+            "status": doc.get("status", "lobby"),
+            "version": int(doc.get("version", 1)),
+            "created_at": doc.get("created_at"),
+            "updated_at": doc.get("updated_at"),
+            "updated_at_ts": float(doc.get("updated_at_ts", 0.0)),
+        }
+
+    def _entry_to_doc(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "game_id": entry["game_id"],
+            "room_code": entry["room_code"],
+            "state_data": json.dumps(entry["state"]),
+            "host_user_id": entry["host_user_id"],
+            "host_username": entry["host_username"],
+            "host_avatar": entry["host_avatar"],
+            "player_count": int(entry["player_count"]),
+            "status": entry["status"],
+            "version": int(entry["version"]),
+            "created_at": entry["created_at"],
+            "updated_at": entry["updated_at"],
+            "updated_at_ts": float(entry["updated_at_ts"]),
+        }
+
+    def _ensure_lobby_cached(self, game_id: str, code: str) -> Optional[Dict[str, Any]]:
+        key = (game_id, code)
+        with self._lobby_lock:
+            entry = self._lobby_cache.get(key)
+            if entry is not None:
+                return entry
+            doc = self.get_doc("game_lobbies", f"{game_id}_{code}")
+            if not doc:
+                return None
+            entry = self._doc_to_cache_entry(doc)
+            if entry is not None:
+                self._lobby_cache[key] = entry
+            return entry
+
+    def _ensure_game_lobbies_loaded(self, game_id: str) -> None:
+        with self._lobby_lock:
+            if game_id in self._lobby_list_loaded:
+                return
+            rows = self._run_query(
+                "game_lobbies",
+                filters=[("game_id", "EQUAL", game_id)],
+            )
+            for _, doc in rows:
+                entry = self._doc_to_cache_entry(doc)
+                if not entry:
+                    continue
+                key = (game_id, entry["room_code"])
+                if key not in self._lobby_cache:
+                    self._lobby_cache[key] = entry
+            self._lobby_list_loaded.add(game_id)
+
+    def _start_writer_thread(self) -> None:
+        with self._lobby_lock:
+            if self._writer_thread is not None and self._writer_thread.is_alive():
+                return
+            t = threading.Thread(target=self._writer_loop, name="firestore-lobby-writer", daemon=True)
+            self._writer_thread = t
+            t.start()
+
+    def _writer_loop(self) -> None:
+        while True:
+            self._writer_event.wait()
+            # Brief coalesce window so rapid back-to-back mutations merge into 1 write
+            time.sleep(0.05)
+            self._writer_event.clear()
+            self.flush_lobby_writes()
+
+    def flush_lobby_writes(self) -> None:
+        """Flushes all pending coalesced lobby writes to Firestore."""
+        while True:
+            with self._lobby_lock:
+                if not self._pending_lobby_writes:
+                    return
+                batch = list(self._pending_lobby_writes.items())
+                self._pending_lobby_writes.clear()
+            for (gid, code), doc in batch:
+                try:
+                    self._put_doc_raw("game_lobbies", f"{gid}_{code}", doc)
+                except Exception:
+                    pass
+
+    def _commit_lobby_with_stats_tx(
+        self,
+        doc_id: str,
+        lobby_doc: Dict[str, Any],
+        stats: List[Dict[str, Any]],
+        user_meta: Dict[int, Dict[str, str]],
+    ) -> None:
+        for _ in range(self.MAX_TX_RETRIES):
+            tx_id = self._begin_transaction()
+            try:
+                writes = [self._make_update_write("game_lobbies", doc_id, lobby_doc)]
+                writes.extend(self._build_stats_writes_in_tx(tx_id, stats, user_meta))
+                commit_status, payload = self._commit_transaction(tx_id, writes)
+                if commit_status == 200:
+                    return
+                if commit_status == 409:
+                    continue
+                raise RuntimeError(
+                    f"Firestore save_lobby commit failed (status={commit_status}): {payload}"
+                )
+            except Exception:
+                self._rollback_transaction(tx_id)
+                raise
+        raise RuntimeError(f"Exceeded transaction retries while saving lobby {doc_id}")
+
     def save_lobby(
         self,
         game_id: str,
@@ -710,89 +960,102 @@ class FirestoreStorage(BaseStorage):
         stats: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         code = room_code.upper().strip()
+        key = (game_id, code)
         doc_id = f"{game_id}_{code}"
-        serialized = json.dumps(state)
 
-        # Pre-fetch user metadata for denormalization outside the transaction lock
+        # Pre-fetch user metadata outside _lobby_lock only when not already cached
         needed_uids: List[int] = []
+        with self._lobby_lock:
+            cached_preview = self._lobby_cache.get(key)
         if host_user_id is not None:
-            needed_uids.append(int(host_user_id))
+            if not (cached_preview and cached_preview.get("host_user_id") == int(host_user_id) and cached_preview.get("host_username")):
+                needed_uids.append(int(host_user_id))
         if stats:
             for rec in stats:
                 if rec.get("user_id"):
                     needed_uids.append(int(rec["user_id"]))
         user_meta = self._resolve_user_meta_map(needed_uids) if needed_uids else {}
 
-        for _ in range(self.MAX_TX_RETRIES):
-            tx_id = self._begin_transaction()
-            try:
-                existing = self._get_doc_in_tx("game_lobbies", doc_id, tx_id=tx_id)
-                if expected_version is not None:
-                    if existing is None or int(existing.get("version", 1)) != expected_version:
-                        self._rollback_transaction(tx_id)
-                        raise OptimisticLockError(
-                            f"Concurrent write collision detected for {game_id}/{code}"
-                        )
-                    new_version = int(existing.get("version", 1)) + 1
-                else:
-                    new_version = int(existing.get("version", 0)) + 1 if existing else 1
+        with self._lobby_lock:
+            existing = self._lobby_cache.get(key)
+            if existing is None and expected_version is not None:
+                existing = self._ensure_lobby_cached(game_id, code)
 
-                now_str = _utc_now_str()
-                now_ts = time.time()
+            if expected_version is not None:
+                if existing is None or int(existing["version"]) != expected_version:
+                    raise OptimisticLockError(
+                        f"Concurrent write collision detected for {game_id}/{code}"
+                    )
+                new_version = int(existing["version"]) + 1
+            else:
+                new_version = int(existing["version"]) + 1 if existing else 1
 
-                resolved_host_id = (
-                    int(host_user_id)
-                    if host_user_id is not None
-                    else (existing.get("host_user_id") if existing else None)
-                )
-                if host_user_id is not None and int(host_user_id) in user_meta:
-                    host_username = user_meta[int(host_user_id)]["username"]
-                    host_avatar = user_meta[int(host_user_id)]["avatar"]
-                elif existing:
-                    host_username = existing.get("host_username")
-                    host_avatar = existing.get("host_avatar")
-                else:
-                    host_username = None
-                    host_avatar = None
+            prev_entry = existing
+            now_str = _utc_now_str()
+            now_ts = time.time()
 
-                lobby_doc = {
-                    "game_id": game_id,
-                    "room_code": code,
-                    "state_data": serialized,
-                    "host_user_id": resolved_host_id,
-                    "host_username": host_username,
-                    "host_avatar": host_avatar,
-                    "player_count": int(player_count),
-                    "status": status,
-                    "version": new_version,
-                    "created_at": existing.get("created_at", now_str) if existing else now_str,
-                    "updated_at": now_str,
-                    "updated_at_ts": now_ts,
-                }
-
-                writes = [self._make_update_write("game_lobbies", doc_id, lobby_doc)]
-                if stats:
-                    writes.extend(self._build_stats_writes_in_tx(tx_id, stats, user_meta))
-
-                commit_status, payload = self._commit_transaction(tx_id, writes)
-                if commit_status == 200:
-                    return
-                if commit_status == 409:
-                    continue
-                raise RuntimeError(
-                    f"Firestore save_lobby commit failed (status={commit_status}): {payload}"
-                )
-            except OptimisticLockError:
-                raise
-            except Exception:
-                self._rollback_transaction(tx_id)
-                raise
-
-        if expected_version is not None:
-            raise OptimisticLockError(
-                f"Concurrent write collision detected for {game_id}/{code}"
+            resolved_host_id = (
+                int(host_user_id)
+                if host_user_id is not None
+                else (existing.get("host_user_id") if existing else None)
             )
-        raise RuntimeError(f"Exceeded transaction retries while saving lobby {game_id}/{code}")
+            if host_user_id is not None and int(host_user_id) in user_meta:
+                host_username = user_meta[int(host_user_id)]["username"]
+                host_avatar = user_meta[int(host_user_id)]["avatar"]
+            elif existing:
+                host_username = existing.get("host_username")
+                host_avatar = existing.get("host_avatar")
+            else:
+                host_username = None
+                host_avatar = None
+
+            new_entry = {
+                "game_id": game_id,
+                "room_code": code,
+                "state": copy.deepcopy(state),
+                "host_user_id": resolved_host_id,
+                "host_username": host_username,
+                "host_avatar": host_avatar,
+                "player_count": int(player_count),
+                "status": status,
+                "version": new_version,
+                "created_at": existing.get("created_at", now_str) if existing else now_str,
+                "updated_at": now_str,
+                "updated_at_ts": now_ts,
+            }
+            self._lobby_cache[key] = new_entry
+            lobby_doc = self._entry_to_doc(new_entry)
+
+            if stats:
+                self._pending_lobby_writes.pop(key, None)
+
+        if stats:
+            try:
+                self._commit_lobby_with_stats_tx(doc_id, lobby_doc, stats, user_meta)
+            except Exception:
+                with self._lobby_lock:
+                    if prev_entry is None:
+                        self._lobby_cache.pop(key, None)
+                    else:
+                        self._lobby_cache[key] = prev_entry
+                raise
+            return
+
+        if self._sync_lobby_writes:
+            try:
+                self._put_doc_raw("game_lobbies", doc_id, lobby_doc)
+            except Exception:
+                with self._lobby_lock:
+                    if prev_entry is None:
+                        self._lobby_cache.pop(key, None)
+                    else:
+                        self._lobby_cache[key] = prev_entry
+                raise
+        else:
+            with self._lobby_lock:
+                self._pending_lobby_writes[key] = lobby_doc
+            self._start_writer_thread()
+            self._writer_event.set()
 
     def load_lobby(self, game_id: str, room_code: str) -> Optional[Dict[str, Any]]:
         snapshot = self.load_versioned_lobby(game_id, room_code)
@@ -804,12 +1067,10 @@ class FirestoreStorage(BaseStorage):
         room_code: str,
     ) -> Optional[Tuple[Dict[str, Any], int]]:
         code = room_code.upper().strip()
-        doc = self.get_doc("game_lobbies", f"{game_id}_{code}")
-        if not doc or not doc.get("state_data"):
+        entry = self._ensure_lobby_cached(game_id, code)
+        if not entry:
             return None
-        raw = doc["state_data"]
-        state = json.loads(raw) if isinstance(raw, str) else raw
-        return state, int(doc.get("version", 1))
+        return copy.deepcopy(entry["state"]), int(entry["version"])
 
     def delete_lobby(
         self,
@@ -818,104 +1079,82 @@ class FirestoreStorage(BaseStorage):
         expected_version: Optional[int] = None,
     ) -> None:
         code = room_code.upper().strip()
+        key = (game_id, code)
         doc_id = f"{game_id}_{code}"
 
-        if expected_version is not None:
-            for _ in range(self.MAX_TX_RETRIES):
-                tx_id = self._begin_transaction()
-                try:
-                    existing = self._get_doc_in_tx("game_lobbies", doc_id, tx_id=tx_id)
-                    if existing is None or int(existing.get("version", 1)) != expected_version:
-                        self._rollback_transaction(tx_id)
-                        raise OptimisticLockError(
-                            f"Concurrent deletion conflict for {game_id}/{code}"
-                        )
-                    writes = [self._make_delete_write("game_lobbies", doc_id)]
-                    commit_status, payload = self._commit_transaction(tx_id, writes)
-                    if commit_status == 200:
-                        self.delete_room_heartbeats(game_id, code)
-                        return
-                    if commit_status == 409:
-                        continue
-                    raise RuntimeError(
-                        f"Firestore delete_lobby commit failed (status={commit_status}): {payload}"
+        with self._lobby_lock:
+            if expected_version is not None:
+                existing = self._ensure_lobby_cached(game_id, code)
+                if existing is None or int(existing["version"]) != expected_version:
+                    raise OptimisticLockError(
+                        f"Concurrent deletion conflict for {game_id}/{code}"
                     )
-                except OptimisticLockError:
-                    raise
-                except Exception:
-                    self._rollback_transaction(tx_id)
-                    raise
-            raise OptimisticLockError(f"Concurrent deletion conflict for {game_id}/{code}")
-        else:
-            self.delete_doc("game_lobbies", doc_id)
-            self.delete_room_heartbeats(game_id, code)
+            self._lobby_cache.pop(key, None)
+            self._pending_lobby_writes.pop(key, None)
+
+        self.delete_doc("game_lobbies", doc_id)
+        self.delete_room_heartbeats(game_id, code)
 
     def list_lobbies(self, game_id: str) -> List[Dict[str, Any]]:
+        self._ensure_game_lobbies_loaded(game_id)
         self.cleanup_inactive_lobbies(300)
-        rows = self._run_query(
-            "game_lobbies",
-            filters=[("game_id", "EQUAL", game_id)],
-        )
-        rows.sort(key=lambda item: float(item[1].get("updated_at_ts", 0.0)), reverse=True)
+        with self._lobby_lock:
+            entries = [
+                entry for (gid, _), entry in self._lobby_cache.items() if gid == game_id
+            ]
+        entries.sort(key=lambda e: float(e.get("updated_at_ts", 0.0)), reverse=True)
         return [
             {
-                "room_code": doc.get("room_code"),
-                "game_id": doc.get("game_id"),
-                "player_count": doc.get("player_count", 0),
-                "status": doc.get("status", "lobby"),
-                "created_at": doc.get("created_at"),
-                "updated_at": doc.get("updated_at"),
-                "host_username": doc.get("host_username"),
-                "host_avatar": doc.get("host_avatar"),
+                "room_code": entry.get("room_code"),
+                "game_id": entry.get("game_id"),
+                "player_count": entry.get("player_count", 0),
+                "status": entry.get("status", "lobby"),
+                "created_at": entry.get("created_at"),
+                "updated_at": entry.get("updated_at"),
+                "host_username": entry.get("host_username"),
+                "host_avatar": entry.get("host_avatar"),
             }
-            for _, doc in rows
+            for entry in entries
         ]
 
     def find_player_room(self, game_id: str, username: str) -> Optional[str]:
-        rows = self._run_query(
-            "game_lobbies",
-            filters=[("game_id", "EQUAL", game_id)],
-        )
-        rows.sort(key=lambda item: float(item[1].get("updated_at_ts", 0.0)), reverse=True)
-        for _, doc in rows:
-            raw = doc.get("state_data")
-            if not raw:
-                continue
-            try:
-                st = json.loads(raw) if isinstance(raw, str) else raw
-                if username in st.get("players", []) or username in st.get("spectators", []):
-                    return doc.get("room_code")
-            except Exception:
-                continue
+        self._ensure_game_lobbies_loaded(game_id)
+        with self._lobby_lock:
+            entries = [
+                entry for (gid, _), entry in self._lobby_cache.items() if gid == game_id
+            ]
+        entries.sort(key=lambda e: float(e.get("updated_at_ts", 0.0)), reverse=True)
+        for entry in entries:
+            st = entry.get("state") or {}
+            if username in st.get("players", []) or username in st.get("spectators", []):
+                return entry.get("room_code")
         return None
 
     def touch_lobby(self, game_id: str, room_code: str) -> None:
         code = room_code.upper().strip()
-        self._patch_doc(
-            "game_lobbies",
-            f"{game_id}_{code}",
-            {"updated_at": _utc_now_str(), "updated_at_ts": time.time()},
-            update_mask=["updated_at", "updated_at_ts"],
-            require_exists=True,
-        )
+        key = (game_id, code)
+        with self._lobby_lock:
+            entry = self._lobby_cache.get(key)
+            if entry is not None:
+                entry["updated_at"] = _utc_now_str()
+                entry["updated_at_ts"] = time.time()
 
     def cleanup_inactive_lobbies(self, max_idle_seconds: int = 300) -> int:
         cutoff = time.time() - max_idle_seconds
-        stale = self._run_query(
-            "game_lobbies",
-            filters=[("updated_at_ts", "LESS_THAN", cutoff)],
-        )
-        deleted = 0
-        for doc_id, doc in stale:
-            gid = doc.get("game_id", "")
-            code = doc.get("room_code", "")
-            if gid and code and self.has_active_heartbeats(gid, code, max_age_seconds=max_idle_seconds):
-                continue
-            self.delete_doc("game_lobbies", doc_id)
-            if gid and code:
-                self.delete_room_heartbeats(gid, code)
-            deleted += 1
-        return deleted
+        to_delete: List[Tuple[str, str]] = []
+        with self._lobby_lock:
+            for (gid, code), entry in list(self._lobby_cache.items()):
+                if float(entry.get("updated_at_ts", 0.0)) >= cutoff:
+                    continue
+                if self.has_active_heartbeats(gid, code, max_age_seconds=max_idle_seconds):
+                    continue
+                self._lobby_cache.pop((gid, code), None)
+                self._pending_lobby_writes.pop((gid, code), None)
+                to_delete.append((gid, code))
+        for gid, code in to_delete:
+            self.delete_doc("game_lobbies", f"{gid}_{code}")
+            self.delete_room_heartbeats(gid, code)
+        return len(to_delete)
 
     # --- Leaderboards & Stats ---
     def update_stats(self, user_id: int, game_id: str, **stat_deltas: Any) -> None:

@@ -627,3 +627,142 @@ def test_storage_factory_selects_firestore(monkeypatch):
     with pytest.raises(ValueError):
         storage_pkg.get_storage()
     monkeypatch.setattr(storage_pkg, "_storage_instance", None)
+
+
+# --- 11. Lobby Cache, Coalesced Write-Through & Keep-Alive Pool ---
+def test_lobby_cache_eliminates_redundant_gets_and_deep_copies():
+    transport = FakeFirestoreTransport()
+    store = FirestoreStorage(project_id="demo-test", requester=transport)
+    uid = store.create_user("CacheHost", "pw")
+
+    store.save_lobby(
+        "connect_four", "CACH", {"players": ["CacheHost"], "board": [1, 2]},
+        host_user_id=uid, player_count=1, status="lobby",
+    )
+    calls_before = len(transport.requests)
+
+    s1, v1 = store.load_versioned_lobby("connect_four", "CACH")
+    s1["board"].append(999)  # caller mutation must not leak into cache
+    s2, v2 = store.load_versioned_lobby("connect_four", "CACH")
+    store.touch_lobby("connect_four", "CACH")
+
+    assert v1 == 1 and v2 == 1
+    assert s2["board"] == [1, 2]
+    assert len(transport.requests) == calls_before
+
+
+def test_lobby_stats_commit_failure_rolls_back_cache():
+    transport = FakeFirestoreTransport()
+    store = FirestoreStorage(project_id="demo-test", requester=transport)
+    uid = store.create_user("RollbackUser", "pw")
+
+    store.save_lobby(
+        "connect_four", "RBAK", {"players": ["RollbackUser"], "turn": 1},
+        host_user_id=uid, player_count=1, status="playing",
+    )
+    # Conflict on stale expected_version
+    with pytest.raises(OptimisticLockError):
+        store.save_lobby(
+            "connect_four", "RBAK", {"players": ["RollbackUser"], "turn": 9},
+            expected_version=99,
+        )
+
+    # Force Firestore commit failure on stats write and verify cache rolls back to version 1
+    orig_commit = store._commit_transaction
+    store._commit_transaction = lambda tx_id, writes: (500, {"error": "boom"})
+    try:
+        with pytest.raises(RuntimeError):
+            store.save_lobby(
+                "connect_four", "RBAK", {"players": ["RollbackUser"], "turn": 2},
+                player_count=1, status="finished", expected_version=1,
+                stats=[{"user_id": uid, "game_id": "connect_four", "wins": 1}],
+            )
+    finally:
+        store._commit_transaction = orig_commit
+
+    st, ver = store.load_versioned_lobby("connect_four", "RBAK")
+    assert ver == 1
+    assert st["turn"] == 1
+
+
+def test_async_coalesced_lobby_writes_merge_rapid_updates():
+    import time as _time
+
+    transport = FakeFirestoreTransport()
+    store = FirestoreStorage(
+        project_id="demo-test", requester=transport, sync_lobby_writes=False,
+    )
+    uid = store.create_user("BurstHost", "pw")
+    # Seed user lookup before measuring lobby writes
+    store.get_user_by_id(uid)
+    calls_before = len(transport.requests)
+
+    for i in range(1, 6):
+        store.save_lobby(
+            "secret_hitler", "BRST", {"players": ["BurstHost"], "step": i},
+            host_user_id=uid, player_count=1, status="lobby",
+            expected_version=None if i == 1 else i - 1,
+        )
+
+    # In-memory cache already has step 5 immediately
+    st, ver = store.load_versioned_lobby("secret_hitler", "BRST")
+    assert ver == 5 and st["step"] == 5
+
+    # Wait briefly for daemon coalescing writer thread to flush
+    deadline = _time.time() + 2.0
+    while store._pending_lobby_writes and _time.time() < deadline:
+        _time.sleep(0.02)
+    store.flush_lobby_writes()
+
+    lobby_writes = [
+        c for c in transport.requests[calls_before:]
+        if "game_lobbies/secret_hitler_BRST" in c["url"] and c["method"] in ("PATCH", "PUT")
+    ]
+    assert 1 <= len(lobby_writes) < 5
+
+
+def test_keepalive_pool_retries_once_on_remote_disconnected():
+    import http.client
+    from storage.firestore_adapter import _KeepAlivePool
+
+    pool = _KeepAlivePool()
+    attempts = []
+
+    class FakeResp:
+        def __init__(self, status, data):
+            self.status = status
+            self._data = data
+            self.will_close = False
+
+        def read(self):
+            return self._data
+
+        def getheader(self, name):
+            return None
+
+    class FakeConn:
+        def __init__(self, idx):
+            self.idx = idx
+            self.timeout = None
+            self.closed = False
+
+        def request(self, method, path, body=None, headers=None):
+            attempts.append(self.idx)
+            if self.idx == 0:
+                raise http.client.RemoteDisconnected("stale socket")
+
+        def getresponse(self):
+            return FakeResp(200, b'{"ok": true}')
+
+        def close(self):
+            self.closed = True
+
+    c0, c1 = FakeConn(0), FakeConn(1)
+    pool._acquire = lambda key, timeout: c0 if not attempts else c1
+
+    status, raw = pool.request("GET", "https://firestore.googleapis.com/v1/test", None, {}, 5.0)
+    assert status == 200
+    assert raw == '{"ok": true}'
+    assert attempts == [0, 1]
+    assert c0.closed is True
+    assert c1.closed is False
