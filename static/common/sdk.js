@@ -8,6 +8,24 @@
 (function (window) {
     'use strict';
 
+    const pendingSaves = new Map();
+    let savePageHideBound = false;
+
+    function onSavePageHide() {
+        GameHub.storage.flushSaves().catch(() => {});
+    }
+
+    function syncSavePageHideListener() {
+        if (typeof window.addEventListener !== 'function') return;
+        if (pendingSaves.size > 0 && !savePageHideBound) {
+            window.addEventListener('pagehide', onSavePageHide);
+            savePageHideBound = true;
+        } else if (pendingSaves.size === 0 && savePageHideBound) {
+            window.removeEventListener('pagehide', onSavePageHide);
+            savePageHideBound = false;
+        }
+    }
+
     const GameHub = {
         version: '2.0.0',
 
@@ -65,6 +83,67 @@
             load: function (gameId) {
                 return GameHub.auth.fetch(`/api/save/${gameId}`)
                     .then(res => res.json());
+            },
+
+            saveDebounced: function (gameId, state, delayMs) {
+                const delay = typeof delayMs === 'number' ? delayMs : 800;
+                let entry = pendingSaves.get(gameId);
+                if (!entry) {
+                    entry = { state: state, timer: null, resolvers: [] };
+                    pendingSaves.set(gameId, entry);
+                } else {
+                    entry.state = state;
+                    if (entry.timer !== null) {
+                        clearTimeout(entry.timer);
+                        entry.timer = null;
+                    }
+                }
+
+                const promise = new Promise((resolve, reject) => {
+                    entry.resolvers.push({ resolve, reject });
+                });
+
+                if (delay <= 0) {
+                    this.flushSaves(gameId);
+                    return promise;
+                }
+
+                entry.timer = setTimeout(() => {
+                    this.flushSaves(gameId);
+                }, delay);
+                syncSavePageHideListener();
+                return promise;
+            },
+
+            flushSaves: function (gameId) {
+                const keys = gameId !== undefined
+                    ? (pendingSaves.has(gameId) ? [gameId] : [])
+                    : Array.from(pendingSaves.keys());
+                if (keys.length === 0) return Promise.resolve([]);
+
+                const promises = keys.map(id => {
+                    const entry = pendingSaves.get(id);
+                    if (!entry) return Promise.resolve(null);
+                    if (entry.timer !== null) {
+                        clearTimeout(entry.timer);
+                        entry.timer = null;
+                    }
+                    pendingSaves.delete(id);
+
+                    return GameHub.storage.save(id, entry.state).then(
+                        result => {
+                            entry.resolvers.forEach(r => r.resolve(result));
+                            return result;
+                        },
+                        err => {
+                            entry.resolvers.forEach(r => r.reject(err));
+                            throw err;
+                        }
+                    );
+                });
+
+                syncSavePageHideListener();
+                return Promise.all(promises);
             }
         },
 
@@ -219,10 +298,15 @@
                 // Own all timers and listeners for one room. No move is ever retried.
                 watchRoom: function (roomCode, render, onExtraEvent) {
                     this.stopWatching();
+                    const api = this;
                     let timer, channel, connection, presence;
                     let busy = false, pending = false, subscribed = false;
                     const session = { refresh, stop, accept };
                     watcher = session;
+
+                    function onPageHide() {
+                        api.stopWatching();
+                    }
 
                     function accept(state) {
                         if (watcher !== session || !state || state.error ||
@@ -276,6 +360,7 @@
                         }
                         document.removeEventListener('visibilitychange', refresh);
                         window.removeEventListener('online', refresh);
+                        window.removeEventListener('pagehide', onPageHide);
                     }
 
                     this.startHeartbeat(roomCode, options.heartbeatInterval, options.onHeartbeat && (reply => {
@@ -286,6 +371,7 @@
                     schedule(false);
                     document.addEventListener('visibilitychange', refresh);
                     window.addEventListener('online', refresh);
+                    window.addEventListener('pagehide', onPageHide);
                     try {
                         channel = this.subscribe(roomCode, render, onExtraEvent);
                         if (channel) {

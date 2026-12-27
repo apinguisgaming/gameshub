@@ -31,7 +31,68 @@
     var timerInterval = null;
     var hasGuessed = false;
     var roomListTimer = null;
+    var roomListPollingActive = false;
+    var roomListListenersBound = false;
+    var roomListInFlight = false;
     var lastLobbySig = "";
+
+    function clearRoomListTimer() {
+        if (roomListTimer) {
+            clearInterval(roomListTimer);
+            roomListTimer = null;
+        }
+    }
+
+    function scheduleRoomListTimer() {
+        if (!roomListPollingActive || document.hidden || currentRoomCode || roomListTimer) return;
+        roomListTimer = setInterval(() => {
+            if (!document.hidden && !currentRoomCode) loadRoomList(true);
+        }, 3000);
+    }
+
+    function handleRoomListVisibilityChange() {
+        if (document.hidden) {
+            clearRoomListTimer();
+            return;
+        }
+        if (roomListPollingActive && !currentRoomCode) {
+            scheduleRoomListTimer();
+            loadRoomList(true);
+        }
+    }
+
+    function handleRoomListPageHide() {
+        clearRoomListTimer();
+    }
+
+    function handleRoomListPageShow() {
+        if (roomListPollingActive && !document.hidden && !currentRoomCode) {
+            scheduleRoomListTimer();
+            loadRoomList(true);
+        }
+    }
+
+    function startRoomListPolling() {
+        roomListPollingActive = true;
+        if (!roomListListenersBound) {
+            document.addEventListener('visibilitychange', handleRoomListVisibilityChange);
+            window.addEventListener('pagehide', handleRoomListPageHide);
+            window.addEventListener('pageshow', handleRoomListPageShow);
+            roomListListenersBound = true;
+        }
+        scheduleRoomListTimer();
+    }
+
+    function stopRoomListPolling() {
+        roomListPollingActive = false;
+        clearRoomListTimer();
+        if (roomListListenersBound) {
+            document.removeEventListener('visibilitychange', handleRoomListVisibilityChange);
+            window.removeEventListener('pagehide', handleRoomListPageHide);
+            window.removeEventListener('pageshow', handleRoomListPageShow);
+            roomListListenersBound = false;
+        }
+    }
 
     // Setup global AJAX timeout (8s)
     $.ajaxSetup({ timeout: 8000 });
@@ -81,15 +142,15 @@
         $('.screen').hide();
         $('#screen-room-browser').show();
         loadRoomList(false);
-        if (!roomListTimer) roomListTimer = setInterval(() => {
-            if (!document.hidden && !currentRoomCode) loadRoomList(true);
-        }, 3000);
+        startRoomListPolling();
     }
 
     function loadRoomList(silent) {
+        if (roomListInFlight) return;
         if (!silent) {
             $('#song-room-list').html('<div class="room-list-loading">Lade Sessions...</div>');
         }
+        roomListInFlight = true;
         $.get('/song-guesser/rooms', function (res) {
             if (!res.rooms || res.rooms.length === 0) {
                 $('#song-room-list').html('<div style="text-align:center; padding:16px; color:#94a3b8; border:1.5px dashed rgba(255,255,255,0.2); border-radius:6px; font-size:0.85rem;">Keine aktiven Sessions.<br>Erstelle oben einen neuen Raum!</div>');
@@ -116,7 +177,11 @@
             });
             $('#song-room-list').html(html);
         }).fail(function () {
-            $('#song-room-list').html('<div style="text-align:center; padding:10px; color:#ef4444; font-size:0.85rem;">Fehler beim Laden der Räume.</div>');
+            if (!silent) {
+                $('#song-room-list').html('<div style="text-align:center; padding:10px; color:#ef4444; font-size:0.85rem;">Fehler beim Laden der Räume.</div>');
+            }
+        }).always(function () {
+            roomListInFlight = false;
         });
     }
 
@@ -212,8 +277,7 @@
     function joinRoom(code) {
         code = code.toUpperCase().trim();
         currentRoomCode = code;
-        clearInterval(roomListTimer);
-        roomListTimer = null;
+        stopRoomListPolling();
         sessionStorage.setItem('song_active_room', code);
         window.location.hash = code;
         $('#song-lobby-code, .active-room-display').text(code);

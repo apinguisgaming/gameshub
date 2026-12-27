@@ -26,6 +26,76 @@
     let serverOffset = 0;
     let settingsQueue = Promise.resolve();
     let timerInterval = null;
+    let roomListTimer = null;
+    let roomListPollingActive = false;
+    let roomListListenersBound = false;
+    let roomListInFlight = false;
+
+    function clearRoomListTimer() {
+        if (roomListTimer !== null) {
+            clearInterval(roomListTimer);
+            roomListTimer = null;
+        }
+    }
+
+    function scheduleRoomListTimer() {
+        if (!roomListPollingActive || document.hidden || currentRoomCode || roomListTimer !== null || typeof setInterval !== 'function') return;
+        roomListTimer = setInterval(function () {
+            if (!document.hidden && !currentRoomCode) window.loadRoomList(true);
+        }, 3000);
+    }
+
+    function handleRoomListVisibilityChange() {
+        if (document.hidden) {
+            clearRoomListTimer();
+            return;
+        }
+        if (roomListPollingActive && !currentRoomCode) {
+            scheduleRoomListTimer();
+            window.loadRoomList(true);
+        }
+    }
+
+    function handleRoomListPageHide() {
+        clearRoomListTimer();
+    }
+
+    function handleRoomListPageShow() {
+        if (roomListPollingActive && !document.hidden && !currentRoomCode) {
+            scheduleRoomListTimer();
+            window.loadRoomList(true);
+        }
+    }
+
+    function startRoomListPolling() {
+        roomListPollingActive = true;
+        if (!roomListListenersBound) {
+            if (typeof document.addEventListener === 'function') {
+                document.addEventListener('visibilitychange', handleRoomListVisibilityChange);
+            }
+            if (typeof window.addEventListener === 'function') {
+                window.addEventListener('pagehide', handleRoomListPageHide);
+                window.addEventListener('pageshow', handleRoomListPageShow);
+            }
+            roomListListenersBound = true;
+        }
+        scheduleRoomListTimer();
+    }
+
+    function stopRoomListPolling() {
+        roomListPollingActive = false;
+        clearRoomListTimer();
+        if (roomListListenersBound) {
+            if (typeof document.removeEventListener === 'function') {
+                document.removeEventListener('visibilitychange', handleRoomListVisibilityChange);
+            }
+            if (typeof window.removeEventListener === 'function') {
+                window.removeEventListener('pagehide', handleRoomListPageHide);
+                window.removeEventListener('pageshow', handleRoomListPageShow);
+            }
+            roomListListenersBound = false;
+        }
+    }
 
     // Singleton Maps Objects
     let streetViewPanorama = null;
@@ -243,6 +313,7 @@
 
     async function enterRoom(code) {
         if (currentRoomCode) return;
+        stopRoomListPolling();
         currentRoomCode = code.toUpperCase();
         try {
             const state = await mp.joinRoom(currentRoomCode);
@@ -281,6 +352,7 @@
         clearInterval(timerInterval);
         showScreen('browser');
         loadRoomList();
+        startRoomListPolling();
     }
 
     window.leaveGame = function () {
@@ -330,11 +402,10 @@
     }
 
     function loadUserCustomItems() {
-        const token = window.GAMEHUB_TOKEN || sessionStorage.getItem('gamehub_token');
-        fetch('/api/save/geo_bingo', {
-            headers: token ? { 'X-Auth-Token': token } : {}
-        })
-        .then(res => res.json())
+        const loadPromise = (window.GameHub && window.GameHub.storage && typeof window.GameHub.storage.load === 'function')
+            ? window.GameHub.storage.load('geo_bingo')
+            : Promise.reject(new Error('GameHub.storage unavailable'));
+        loadPromise
         .then(data => {
             if (data && data.success && data.state && Array.isArray(data.state.custom_items)) {
                 userCustomItems = data.state.custom_items;
@@ -365,15 +436,13 @@
 
     function saveUserCustomItems() {
         localStorage.setItem('geobingo_custom_items', JSON.stringify(userCustomItems));
-        const token = window.GAMEHUB_TOKEN || sessionStorage.getItem('gamehub_token');
-        fetch('/api/save/geo_bingo', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                ...(token ? { 'X-Auth-Token': token } : {})
-            },
-            body: JSON.stringify({ state: { custom_items: userCustomItems } })
-        }).catch(err => console.warn('[GeoBingo] Cloud save failed:', err));
+        if (window.GameHub && window.GameHub.storage) {
+            const saveFn = typeof window.GameHub.storage.saveDebounced === 'function'
+                ? window.GameHub.storage.saveDebounced.bind(window.GameHub.storage)
+                : window.GameHub.storage.save.bind(window.GameHub.storage);
+            saveFn('geo_bingo', { custom_items: userCustomItems })
+                .catch(err => console.warn('[GeoBingo] Cloud save failed:', err));
+        }
 
         if (gameState && gameState.host === currentUser) {
             updateSetting('host_custom_items', userCustomItems);
@@ -755,7 +824,9 @@
         sendAction('reset_game').catch(error => showGeoToast(error.message));
     };
 
-    window.loadRoomList = function () {
+    window.loadRoomList = function (silent) {
+        if (roomListInFlight) return;
+        roomListInFlight = true;
         $.get('/geo-bingo/rooms', function (res) {
             const container = document.getElementById('room-list-container');
             if (!container) return;
@@ -781,6 +852,8 @@
                 `;
                 container.appendChild(row);
             });
+        }).always(function () {
+            roomListInFlight = false;
         });
     };
 
@@ -1986,6 +2059,8 @@
         const savedRoom = sessionStorage.getItem('geobingo_room');
         if (savedRoom) {
             enterRoom(savedRoom);
+        } else {
+            startRoomListPolling();
         }
 
         const blocker = document.getElementById('judge-drag-blocker');

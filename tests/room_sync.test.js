@@ -725,3 +725,70 @@ test('Geo Bingo rejoins judging before Maps loads and restores the current camer
         data: { round_id: 'match', target_player: 'alice', item_idx: 0, approved: true }
     }]);
 });
+
+test('pagehide tears down active watchRoom timers, channels and listeners', async () => {
+    const env = createEnv({ initialState: makeSnapshot(1) });
+    const windowListenersBefore = env.window.listenerCount();
+    const docListenersBefore = env.document.listenerCount();
+    const mp = env.GameHub.multiplayer('song_guesser', {
+        onPresence: () => {}
+    });
+
+    await mp.watchRoom('ABCD', () => {});
+    const channel = env.getChannel('song_guesser-ABCD');
+    const presence = env.getChannel('presence-song_guesser-ABCD');
+    channel.emit('pusher:subscription_succeeded');
+    await env.clock.flush();
+
+    assert.ok(env.clock.timerCount() > 0);
+    env.window.dispatchEvent('pagehide');
+    await env.clock.flush();
+
+    assert.equal(env.clock.timerCount(), 0);
+    assert.equal(channel.listenerCount(), 0);
+    assert.equal(presence.listenerCount(), 0);
+    assert.ok(env.unsubscribed.includes('song_guesser-ABCD'));
+    assert.ok(env.unsubscribed.includes('presence-song_guesser-ABCD'));
+    assert.equal(env.window.listenerCount(), windowListenersBefore);
+    assert.equal(env.document.listenerCount(), docListenersBefore);
+});
+
+test('storage.saveDebounced coalesces writes and flushSaves / pagehide flush immediately', async () => {
+    const env = createEnv();
+    const windowListenersBefore = env.window.listenerCount();
+    const saveCalls = () => env.fetchCalls.filter(c => c.url.startsWith('/api/save/') && c.method === 'POST');
+
+    // Coalesces multiple rapid writes into a single POST with the latest state
+    const p1 = env.GameHub.storage.saveDebounced('geo_bingo', { custom_items: ['a'] }, 800);
+    await env.clock.advance(400);
+    const p2 = env.GameHub.storage.saveDebounced('geo_bingo', { custom_items: ['a', 'b'] }, 800);
+    await env.clock.advance(799);
+    assert.equal(saveCalls().length, 0);
+
+    await env.clock.advance(1);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.deepEqual(r1, { ok: true });
+    assert.deepEqual(r2, { ok: true });
+    assert.equal(saveCalls().length, 1);
+    assert.equal(saveCalls()[0].url, '/api/save/geo_bingo');
+    assert.deepEqual(JSON.parse(saveCalls()[0].options.body), { state: { custom_items: ['a', 'b'] } });
+    assert.equal(env.window.listenerCount(), windowListenersBefore);
+
+    // Explicit flushSaves sends immediately without waiting for timer
+    const p3 = env.GameHub.storage.saveDebounced('geo_bingo', { custom_items: ['c'] }, 800);
+    assert.equal(saveCalls().length, 1);
+    await env.GameHub.storage.flushSaves('geo_bingo');
+    assert.deepEqual(await p3, { ok: true });
+    assert.equal(saveCalls().length, 2);
+    assert.deepEqual(JSON.parse(saveCalls()[1].options.body), { state: { custom_items: ['c'] } });
+    assert.equal(env.clock.timerCount(), 0);
+    assert.equal(env.window.listenerCount(), windowListenersBefore);
+
+    // pagehide flushes pending saves and detaches its listener
+    const p4 = env.GameHub.storage.saveDebounced('nexus_dex', { lang: 'de' }, 800);
+    env.window.dispatchEvent('pagehide');
+    assert.deepEqual(await p4, { ok: true });
+    assert.equal(saveCalls().length, 3);
+    assert.equal(saveCalls()[2].url, '/api/save/nexus_dex');
+    assert.equal(env.window.listenerCount(), windowListenersBefore);
+});

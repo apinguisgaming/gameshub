@@ -39,6 +39,69 @@
         var currentGameState = null;
 
         var roomListTimer = null;
+        var roomListPollingActive = false;
+        var roomListListenersBound = false;
+        var roomListInFlight = false;
+
+        function clearRoomListTimer() {
+            if (roomListTimer) {
+                clearInterval(roomListTimer);
+                roomListTimer = null;
+            }
+        }
+
+        function scheduleRoomListTimer() {
+            if (!roomListPollingActive || document.hidden || currentRoomCode || roomListTimer) return;
+            roomListTimer = setInterval(function () {
+                if (!document.hidden && !currentRoomCode && $('#room-browser-screen').is(':visible')) {
+                    loadRoomList(true);
+                }
+            }, 3000);
+        }
+
+        function handleRoomListVisibilityChange() {
+            if (document.hidden) {
+                clearRoomListTimer();
+                return;
+            }
+            if (roomListPollingActive && !currentRoomCode && $('#room-browser-screen').is(':visible')) {
+                scheduleRoomListTimer();
+                loadRoomList(true);
+            }
+        }
+
+        function handleRoomListPageHide() {
+            clearRoomListTimer();
+        }
+
+        function handleRoomListPageShow() {
+            if (roomListPollingActive && !document.hidden && !currentRoomCode && $('#room-browser-screen').is(':visible')) {
+                scheduleRoomListTimer();
+                loadRoomList(true);
+            }
+        }
+
+        function startRoomListPolling() {
+            roomListPollingActive = true;
+            if (!roomListListenersBound) {
+                document.addEventListener('visibilitychange', handleRoomListVisibilityChange);
+                window.addEventListener('pagehide', handleRoomListPageHide);
+                window.addEventListener('pageshow', handleRoomListPageShow);
+                roomListListenersBound = true;
+            }
+            scheduleRoomListTimer();
+        }
+
+        function stopRoomListPolling() {
+            roomListPollingActive = false;
+            clearRoomListTimer();
+            if (roomListListenersBound) {
+                document.removeEventListener('visibilitychange', handleRoomListVisibilityChange);
+                window.removeEventListener('pagehide', handleRoomListPageHide);
+                window.removeEventListener('pageshow', handleRoomListPageShow);
+                roomListListenersBound = false;
+            }
+        }
 
         // Setup global AJAX timeout (8s)
         $.ajaxSetup({ timeout: 8000 });
@@ -80,13 +143,7 @@
             $('.screen').hide();
             $('#room-browser-screen').show();
             loadRoomList(false);
-            if (!roomListTimer) {
-                roomListTimer = setInterval(function () {
-                    if ($('#room-browser-screen').is(':visible')) {
-                        loadRoomList(true);
-                    }
-                }, 3000);
-            }
+            startRoomListPolling();
         }
 
         function escapedText(value) {
@@ -94,9 +151,11 @@
         }
 
         function loadRoomList(silent) {
+            if (roomListInFlight) return;
             if (!silent) {
                 $('#room-list-container').html('<div style="text-align:center; padding:15px; color:#aaa;">Lade Räume...</div>');
             }
+            roomListInFlight = true;
             $.get('/secret-hitler/rooms', function (res) {
                 if (!res.rooms || res.rooms.length === 0) {
                     $('#room-list-container').html('<div style="text-align:center; padding:20px; color:#777; background:#111; border:2px dashed #444;">Keine aktiven Räume gefunden.<br><span style="font-size:12px;">Erstelle den ersten Raum oben!</span></div>');
@@ -119,7 +178,11 @@
                 });
                 $('#room-list-container').html(html);
             }).fail(function () {
-                $('#room-list-container').html('<div style="text-align:center; padding:15px; color:#ff6b6b;">Fehler beim Laden der Räume.</div>');
+                if (!silent) {
+                    $('#room-list-container').html('<div style="text-align:center; padding:15px; color:#ff6b6b;">Fehler beim Laden der Räume.</div>');
+                }
+            }).always(function () {
+                roomListInFlight = false;
             });
         }
 
@@ -148,7 +211,7 @@
             if (currentRoomCode) return;
             code = code.toUpperCase().trim();
             currentRoomCode = code;
-            if (roomListTimer) { clearInterval(roomListTimer); roomListTimer = null; }
+            stopRoomListPolling();
             window.location.hash = code;
             $('#lobby-room-code').text(code);
             $('.active-room-display').text(code);
