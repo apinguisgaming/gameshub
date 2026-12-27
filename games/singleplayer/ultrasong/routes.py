@@ -18,97 +18,78 @@ Der PC ist von aussen nie erreichbar; ohne laufenden Spielabend zeigt die Seite 
 """
 import hashlib
 import hmac
-import json
 import os
 import re
 import secrets
-import sqlite3
-import threading
 import time
 import zipfile
-from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 from urllib.parse import quote
 
-from flask import Blueprint, Response, abort, jsonify, redirect, render_template, request, send_file, stream_with_context
+from flask import Blueprint, Response, abort, jsonify, redirect, render_template, request, stream_with_context
 
 from apps.auth.decorators import get_current_user, is_admin
 from config import DATA_DIR
+from .store import (
+    CorruptZipError,
+    LocalUpload,
+    ONLINE_S,
+    ORDER_TTL,
+    PCOfflineError,
+    RateLimitError,
+    SQLiteUltraSongStore,
+    SongNotFoundError,
+    StaleManifestError,
+    UPLOAD_KEEP_S,
+    UltraSongStore,
+    UploadOffsetError,
+    file_key as _file_key,
+    valid_name as _valid_name,
+)
 
 ultrasong_bp = Blueprint('ultrasong_bp', __name__)
 
 FILES = Path(DATA_DIR) / 'ultrasong'
 DB = Path(DATA_DIR) / 'ultrasong.db'
-ONLINE_S = 10            # so lange nach dem letzten Abholen gilt der PC als online
-ORDER_TTL = 60           # nicht abgeholte Bestellungen verfallen danach
-UPLOAD_KEEP_S = 3600     # abgebrochene Downloads: hochgeladene ZIP spaetestens dann weg
 MAX_CHUNK = 8 << 20
 MAX_COVER = 2 << 20
 YT_ID = re.compile(r'[\w-]{6,20}')
-_lock = threading.Lock()
+
+_store: Optional[UltraSongStore] = None
+_default_sqlite_store: Optional[SQLiteUltraSongStore] = None
 
 
-# --- Speicher (eigene kleine SQLite-Datei) -----------------------------------------------------------
-
-@contextmanager
-def _db():
-    """Verbindung mit Commit am Ende (bei Fehler Rollback), danach geschlossen."""
-    con = sqlite3.connect(DB, timeout=10)
-    con.row_factory = sqlite3.Row
-    con.executescript('''
-        CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, kind TEXT, data TEXT,
-            created REAL, taken REAL, done REAL, ok INTEGER, result TEXT);
-        CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
-        CREATE TABLE IF NOT EXISTS pc_songs (name TEXT PRIMARY KEY, size INTEGER, created REAL);
-        CREATE TABLE IF NOT EXISTS uploads (name TEXT PRIMARY KEY, size INTEGER, at REAL);
-        DROP TABLE IF EXISTS songs;
-    ''')
-    if 'obj' not in [c[1] for c in con.execute('PRAGMA table_info(uploads)')]:
-        con.execute('ALTER TABLE uploads ADD COLUMN obj TEXT')   # Objekt in B2, sonst liegt die ZIP hier
-    try:
-        with con:
-            yield con
-    finally:
-        con.close()
+def set_store(store: Optional[UltraSongStore]) -> None:
+    """Inject a custom UltraSongStore (or pass None to revert to the default SQLite store)."""
+    global _store
+    _store = store
 
 
-def _get(con, k, default=None):
-    row = con.execute('SELECT v FROM kv WHERE k=?', (k,)).fetchone()
-    return json.loads(row['v']) if row else default
+def get_store() -> UltraSongStore:
+    """Return the active UltraSongStore.
 
-
-def _put(con, k, v):
-    con.execute('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', (k, json.dumps(v)))
-
-
-def _pc_state(con) -> dict:
-    pc = _get(con, 'pc', {})
-    online = bool(pc) and not pc.get('bye') and time.time() - pc.get('seen', 0) < ONLINE_S
-    return {'online': online, 'since': pc.get('since') if online else None, 'jobs': pc.get('jobs', [])}
-
-
-def _file_key(name: str) -> str:
-    return hashlib.sha1(name.encode('utf-8')).hexdigest()[:20]
-
-
-def _cleanup(con):
-    now = time.time()
-    con.execute('UPDATE orders SET done=?, ok=0, result=? WHERE done IS NULL AND taken IS NULL AND created<?',
-                (now, json.dumps('Der PC zu Hause hat nicht reagiert.'), now - ORDER_TTL))
-    con.execute('DELETE FROM orders WHERE created<?', (now - 3600,))
-    for r in con.execute('SELECT name FROM uploads WHERE at<?', (now - UPLOAD_KEEP_S,)).fetchall():
-        _drop_upload(con, r['name'])
-    if FILES.is_dir():   # Reste (Covers geloeschter Songs, abgebrochene Uploads) nach einer Stunde weg
-        keep = {_file_key(r['name']) + '.zip' for r in con.execute('SELECT name FROM uploads')}
-        keep |= {_file_key(r['name']) + '.jpg' for r in con.execute('SELECT name FROM pc_songs')}
-        for f in FILES.iterdir():
-            if f.name not in keep and f.stat().st_mtime < now - 3600:
-                f.unlink(missing_ok=True)
-
-
-def _drop_upload(con, name: str):
-    (FILES / (_file_key(name) + '.zip')).unlink(missing_ok=True)
-    con.execute('DELETE FROM uploads WHERE name=?', (name,))
+    When no custom store is injected, lazily returns a SQLiteUltraSongStore bound to
+    the current module-level DB and FILES paths (so test overrides of DATA_DIR/DB/FILES work).
+    """
+    global _default_sqlite_store
+    if _store is not None:
+        return _store
+    db_path = Path(DB)
+    files_dir = Path(FILES)
+    if (
+        _default_sqlite_store is None
+        or _default_sqlite_store.db_path != db_path
+        or _default_sqlite_store.files_dir != files_dir
+    ):
+        _default_sqlite_store = SQLiteUltraSongStore(
+            db_path=db_path,
+            files_dir=files_dir,
+            online_s=ONLINE_S,
+            order_ttl=ORDER_TTL,
+            upload_keep_s=UPLOAD_KEEP_S,
+        )
+    return _default_sqlite_store
 
 
 # --- Backblaze B2 (S3-Schnittstelle, vorsignierte Links) -----------------------------------------------
@@ -167,15 +148,10 @@ def _client() -> bool:
     return bool(key and given) and hmac.compare_digest(given.encode(), key.encode())
 
 
-def _guest_info(con) -> dict:
-    return _get(con, 'guest') or {}
-
-
 def _valid_guest_code(code: str) -> bool:
     if not code or len(code) > 64:
         return False
-    with _db() as con:
-        info = _guest_info(con)
+    info = get_store().get_guest()
     active = str(info.get('code') or '')
     return bool(active) and hmac.compare_digest(code.encode(), active.encode())
 
@@ -282,15 +258,14 @@ def _validate(kind: str, d: dict) -> dict:
 @_member_or_guest
 def state():
     is_guest = _guest() and not _client()
-    with _lock, _db() as con:
-        _cleanup(con)
-        pc = _pc_state(con)
-        songs = [dict(r) for r in con.execute('SELECT name, size, created FROM pc_songs ORDER BY created DESC')]
-    for s in songs:
-        s['key'] = _file_key(s['name'])
-        s['cover'] = int((FILES / (s['key'] + '.jpg')).is_file())
-    return jsonify({'pc': {'online': pc['online'], 'since': pc['since']}, 'jobs': pc['jobs'], 'songs': songs,
-                    'admin': (not _client() and not is_guest and is_admin()), 'guest': is_guest})
+    st = get_store().get_state()
+    return jsonify({
+        'pc': st['pc'],
+        'jobs': st['jobs'],
+        'songs': st['songs'],
+        'admin': (not _client() and not is_guest and is_admin()),
+        'guest': is_guest,
+    })
 
 
 @ultrasong_bp.route('/api/order', methods=['POST'])
@@ -302,42 +277,42 @@ def order():
         data = _validate(kind, body.get('data') or {})
     except (ValueError, TypeError):
         return jsonify({'message': 'Ungültige Bestellung'}), 400
-    is_guest = _guest() and not _client()
+    is_client = _client()
+    is_guest = _guest() and not is_client
     if is_guest and kind not in GUEST_KINDS:
         return jsonify({'message': 'Mit Gast-Code nicht erlaubt.'}), 403
-    if kind == 'stop' and (_client() or not is_admin()):
+    if kind == 'stop' and (is_client or not is_admin()):
         return jsonify({'message': 'Nur Admins können den Spielabend beenden.'}), 403
-    user = CLIENT_USER if _client() else (GUEST_USER if is_guest else str((get_current_user() or {}).get('username', '?')))
-    now = time.time()
-    with _lock, _db() as con:
-        if not _pc_state(con)['online']:
-            return jsonify({'message': 'Der PC zu Hause ist gerade aus.'}), 503
-        if kind == 'fetch' and _client():
-            # das Spiel darf jeden Song der Bibliothek holen (auch aeltere, die die Suche als vorhanden meldet)
-            if not all(_valid_name(n) for n in data['names']):
-                return jsonify({'message': 'Ungültige Bestellung'}), 400
-            data['any'] = True
-        elif kind == 'fetch':
-            known = {r['name'] for r in con.execute('SELECT name FROM pc_songs')}
-            if not set(data['names']) <= known:
-                return jsonify({'message': 'Diesen Song gibt es am PC nicht (mehr).'}), 404
-        recent = con.execute('SELECT COUNT(*) FROM orders WHERE user=? AND created>?', (user, now - 300)).fetchone()[0]
-        if recent > (600 if _client() else 150):   # das Spiel prueft pro Suche ~20 Songtexte
-            return jsonify({'message': 'Zu viele Bestellungen – kurz durchatmen.'}), 429
-        cur = con.execute('INSERT INTO orders (user, kind, data, created) VALUES (?, ?, ?, ?)',
-                          (user, kind, json.dumps(data), now))
-    return jsonify({'id': cur.lastrowid})
+    user = CLIENT_USER if is_client else (GUEST_USER if is_guest else str((get_current_user() or {}).get('username', '?')))
+    if kind == 'fetch' and is_client:
+        # das Spiel darf jeden Song der Bibliothek holen (auch aeltere, die die Suche als vorhanden meldet)
+        if not all(_valid_name(n) for n in data['names']):
+            return jsonify({'message': 'Ungültige Bestellung'}), 400
+        data['any'] = True
+    try:
+        order_id = get_store().create_order(
+            user=user,
+            kind=kind,
+            data=data,
+            require_known_songs=(kind == 'fetch' and not is_client),
+            rate_limit=600 if is_client else 150,   # das Spiel prueft pro Suche ~20 Songtexte
+        )
+    except PCOfflineError:
+        return jsonify({'message': 'Der PC zu Hause ist gerade aus.'}), 503
+    except SongNotFoundError:
+        return jsonify({'message': 'Diesen Song gibt es am PC nicht (mehr).'}), 404
+    except RateLimitError:
+        return jsonify({'message': 'Zu viele Bestellungen – kurz durchatmen.'}), 429
+    return jsonify({'id': order_id})
 
 
 @ultrasong_bp.route('/api/order/<int:oid>')
 @_member_or_guest
 def order_result(oid: int):
-    with _lock, _db() as con:
-        _cleanup(con)
-        r = con.execute('SELECT done, ok, result FROM orders WHERE id=?', (oid,)).fetchone()
-    if r is None:
+    res = get_store().get_order(oid)
+    if res is None:
         return jsonify({'message': 'Unbekannte Bestellung'}), 404
-    return jsonify(_result(r))
+    return jsonify(res)
 
 
 @ultrasong_bp.route('/api/orders')
@@ -350,18 +325,7 @@ def order_results():
         return jsonify({'message': 'Ungültige ids'}), 400
     if not ids:
         return jsonify({})
-    with _lock, _db() as con:
-        _cleanup(con)
-        rows = con.execute(f"SELECT id, done, ok, result FROM orders WHERE id IN ({','.join('?' * len(ids))})",
-                           ids).fetchall()
-    return jsonify({str(r['id']): _result(r) for r in rows})
-
-
-def _result(r) -> dict:
-    if r['done'] is None:
-        return {'done': False}
-    res = json.loads(r['result']) if r['result'] else None
-    return {'done': True, 'ok': bool(r['ok']), 'data': res if r['ok'] else None, 'error': None if r['ok'] else res}
+    return jsonify(get_store().get_orders(ids))
 
 
 @ultrasong_bp.route('/links')
@@ -369,41 +333,28 @@ def _result(r) -> dict:
 def links():
     """Download-Links direkt zu B2 (?keys=a,b); {'files': null}, wenn die ZIPs hier liegen (dann /dl, /dl-all)."""
     keys = [k for k in request.args.get('keys', '').split(',') if k][:50]
-    with _lock, _db() as con:
-        by_key = {_file_key(r['name']): dict(r) for r in con.execute('SELECT name, size, obj FROM uploads')}
-    if not keys or not all(k in by_key for k in keys):
+    uploads = get_store().get_uploads_by_keys(keys)
+    if uploads is None:
         abort(404)
-    if not _b2() or not all(by_key[k]['obj'] for k in keys):
+    if not _b2() or not all(u['obj'] for u in uploads):
         return jsonify({'files': None})
-    return jsonify({'files': [{'name': by_key[k]['name'], 'size': by_key[k]['size'],
-                               'url': _b2_url('GET', by_key[k]['obj'], by_key[k]['name'] + '.zip')} for k in keys]})
+    return jsonify({'files': [{'name': u['name'], 'size': u['size'],
+                               'url': _b2_url('GET', u['obj'], u['name'] + '.zip')} for u in uploads]})
 
 
-def _uploaded(keys: list) -> list:
-    """(Name, ZIP-Pfad) der hier hochgeladenen Songs zu den Schluesseln, in dieser Reihenfolge."""
-    with _lock, _db() as con:
-        by_key = {_file_key(r['name']): r['name'] for r in con.execute('SELECT name FROM uploads WHERE obj IS NULL')}
-    out = [(by_key[k], FILES / (k + '.zip')) for k in keys if k in by_key]
-    if len(out) != len(keys) or not all(z.is_file() for _, z in out):
-        abort(404)
-    return out
-
-
-def _then_delete(chunks, names: list):
+def _then_delete(store: UltraSongStore, chunks, names: list):
     """Reicht die Daten durch und loescht die ZIPs, sobald alles beim Browser angekommen ist."""
     complete = False
     try:
         yield from chunks
         complete = True
     finally:
-        if complete:   # abgebrochen: liegen lassen fuer einen neuen Versuch (_cleanup raeumt nach 1 h)
-            with _lock, _db() as con:
-                for n in names:
-                    _drop_upload(con, n)
+        if complete:   # abgebrochen: liegen lassen fuer einen neuen Versuch (cleanup raeumt nach 1 h)
+            store.delete_uploads(names)
 
 
-def _read(path: Path):
-    with open(path, 'rb') as f:
+def _read_upload(upload: LocalUpload):
+    with upload.open_stream() as f:
         while chunk := f.read(256 * 1024):
             yield chunk
 
@@ -411,19 +362,25 @@ def _read(path: Path):
 @ultrasong_bp.route('/dl/<key>')
 @_member
 def download(key: str):
-    [(name, z)] = _uploaded([key])
-    return Response(_then_delete(_read(z), [name]), mimetype='application/zip', headers={
-        'Content-Length': str(z.stat().st_size),
-        'Content-Disposition': f"attachment; filename*=UTF-8''{quote(name)}.zip"})
+    store = get_store()
+    uploads = store.get_local_uploads([key])
+    if not uploads:
+        abort(404)
+    [upload] = uploads
+    return Response(_then_delete(store, _read_upload(upload), [upload.name]), mimetype='application/zip', headers={
+        'Content-Length': str(upload.size),
+        'Content-Disposition': f"attachment; filename*=UTF-8''{quote(upload.name)}.zip"})
 
 
 @ultrasong_bp.route('/cover/<key>')
 @_member
 def cover(key: str):
-    jpg = FILES / (key + '.jpg')
-    if not re.fullmatch(r'[0-9a-f]{20}', key) or not jpg.is_file():
+    if not re.fullmatch(r'[0-9a-f]{20}', key):
         abort(404)
-    return send_file(jpg, mimetype='image/jpeg', max_age=3600)
+    data = get_store().get_cover(key)
+    if data is None:
+        abort(404)
+    return Response(data, mimetype='image/jpeg', headers={'Cache-Control': 'public, max-age=3600'})
 
 
 class _Pipe:
@@ -449,14 +406,16 @@ def download_all():
     keys = [k for k in request.args.get('keys', '').split(',') if k]
     if not keys:
         abort(404)
-    songs = _uploaded(keys)
-    files = [z for _, z in songs]
+    store = get_store()
+    uploads = store.get_local_uploads(keys)
+    if not uploads:
+        abort(404)
 
     def gen():
         pipe = _Pipe()
         with zipfile.ZipFile(pipe, 'w', zipfile.ZIP_STORED) as out:
-            for f in files:
-                with zipfile.ZipFile(f) as src:
+            for upload in uploads:
+                with upload.open_stream() as f, zipfile.ZipFile(f) as src:
                     for info in src.infolist():
                         with src.open(info) as a, out.open(info.filename, 'w', force_zip64=True) as b:
                             while chunk := a.read(256 * 1024):
@@ -465,8 +424,11 @@ def download_all():
         yield pipe.take()
 
     stamp = time.strftime('%d.%m.%Y')
-    return Response(stream_with_context(_then_delete(gen(), [n for n, _ in songs])), mimetype='application/zip', headers={
-        'Content-Disposition': f'attachment; filename="UltraSong {stamp} ({len(files)} Songs).zip"'})
+    return Response(
+        stream_with_context(_then_delete(store, gen(), [u.name for u in uploads])),
+        mimetype='application/zip',
+        headers={'Content-Disposition': f'attachment; filename="UltraSong {stamp} ({len(uploads)} Songs).zip"'},
+    )
 
 
 # --- PC (UltraSong-Hub im Spielabend-Modus) -------------------------------------------------------------
@@ -475,35 +437,14 @@ def download_all():
 @_pc
 def pc_sync():
     body = request.get_json(silent=True) or {}
-    now = time.time()
-    with _lock, _db() as con:
-        for res in body.get('results') or []:
-            con.execute('UPDATE orders SET done=?, ok=?, result=? WHERE id=? AND done IS NULL',
-                        (now, 1 if res.get('ok') else 0,
-                         json.dumps(res.get('data') if res.get('ok') else res.get('error')), res.get('id')))
-        jobs = body.get('jobs') if isinstance(body.get('jobs'), list) else []
-        _put(con, 'pc', {'seen': now, 'since': body.get('since'), 'bye': bool(body.get('bye')), 'jobs': jobs[-20:]})
-        if body.get('bye'):   # PC aus: Songliste und Covers weg, hier bleibt nichts liegen
-            for r in con.execute('SELECT name FROM pc_songs').fetchall():
-                (FILES / (_file_key(r['name']) + '.jpg')).unlink(missing_ok=True)
-            con.execute('DELETE FROM pc_songs')
-            return jsonify({'ok': True})
-        if isinstance(body.get('songs'), list):
-            con.execute('DELETE FROM pc_songs')
-            con.executemany('INSERT OR REPLACE INTO pc_songs (name, size, created) VALUES (?, ?, ?)',
-                            [(s['name'], int(s.get('size') or 0), float(s.get('created') or 0))
-                             for s in body['songs'][:200] if isinstance(s, dict) and _valid_name(s.get('name'))])
-        _cleanup(con)
-        rows = con.execute('SELECT id, kind, data FROM orders WHERE taken IS NULL AND done IS NULL ORDER BY id').fetchall()
-        con.executemany('UPDATE orders SET taken=? WHERE id=?', [(now, r['id']) for r in rows])
-        covers = [r['name'] for r in con.execute('SELECT name FROM pc_songs')
-                  if (FILES / (_file_key(r['name']) + '.jpg')).is_file()]
-    return jsonify({'commands': [{'id': r['id'], 'kind': r['kind'], 'data': json.loads(r['data'])} for r in rows],
-                    'covers': covers})
-
-
-def _valid_name(name) -> bool:
-    return isinstance(name, str) and 0 < len(name) <= 200 and not any(c in name for c in '/\\\0') and name.strip('.') != ''
+    res = get_store().pc_sync(
+        results=body.get('results'),
+        jobs=body.get('jobs'),
+        since=body.get('since'),
+        bye=bool(body.get('bye')),
+        songs=body.get('songs'),
+    )
+    return jsonify(res)
 
 
 @ultrasong_bp.route('/pc/cover', methods=['POST'])
@@ -513,8 +454,7 @@ def pc_cover():
     data = request.get_data(cache=False)
     if not _valid_name(name) or not data or len(data) > MAX_COVER:
         abort(400)
-    FILES.mkdir(parents=True, exist_ok=True)
-    (FILES / (_file_key(name) + '.jpg')).write_bytes(data)
+    get_store().save_cover(name, data)
     return jsonify({'ok': True})
 
 
@@ -529,29 +469,12 @@ def pc_upload():
     data = request.get_data(cache=False)
     if len(data) > MAX_CHUNK:
         abort(413)
-    FILES.mkdir(parents=True, exist_ok=True)
-    key = _file_key(name)
-    part = FILES / (key + '.part')
-    with _lock:
-        size = part.stat().st_size if part.exists() else 0
-        if offset == 0:
-            size = 0
-            part.write_bytes(b'')
-        if offset != size:
-            return jsonify({'message': f'Erwartet Offset {size}'}), 409
-        with open(part, 'ab') as f:
-            f.write(data)
-        if not last:
-            return jsonify({'ok': True})
-        z = FILES / (key + '.zip')
-        if not zipfile.is_zipfile(part):
-            part.unlink(missing_ok=True)
-            return jsonify({'message': 'ZIP kaputt'}), 400
-        os.replace(part, z)
-        with _db() as con:
-            con.execute('INSERT OR REPLACE INTO uploads (name, size, at, obj) VALUES (?, ?, ?, NULL)',
-                        (name, z.stat().st_size, time.time()))
-            _cleanup(con)
+    try:
+        get_store().append_upload_chunk(name, offset, data, last)
+    except UploadOffsetError as exc:
+        return jsonify({'message': f'Erwartet Offset {exc.expected_offset}'}), 409
+    except CorruptZipError:
+        return jsonify({'message': 'ZIP kaputt'}), 400
     return jsonify({'ok': True})
 
 
@@ -576,9 +499,7 @@ def pc_b2_done():
     size = request.args.get('size', type=int)
     if not _valid_name(name) or not re.fullmatch(r'songs/[0-9a-f]{20}-\d+\.zip', obj) or not size:
         abort(400)
-    with _lock, _db() as con:
-        _drop_upload(con, name)   # aeltere Fassung hier, falls vorhanden
-        con.execute('INSERT INTO uploads (name, size, at, obj) VALUES (?, ?, ?, ?)', (name, size, time.time(), obj))
+    get_store().record_b2_upload(name, obj, size)
     return jsonify({'ok': True})
 
 
@@ -633,11 +554,10 @@ def pc_lib_publish():
     info = {k: d.get(k) for k in ('version', 'files', 'bytes', 'size')}
     if not all(isinstance(v, int) and v >= 0 for v in info.values()) or not info['version']:
         abort(400)
-    with _lock, _db() as con:
-        old = _get(con, 'lib' if kind == 'lib' else 'lib_game')
-        if old and old.get('version', 0) > info['version']:
-            return jsonify({'message': 'aeltere Version'}), 409
-        _put(con, 'lib' if kind == 'lib' else 'lib_game', {**info, 'kind': kind, 'at': time.time()})
+    try:
+        get_store().publish_lib_manifest(kind, info)
+    except StaleManifestError:
+        return jsonify({'message': 'aeltere Version'}), 409
     return jsonify({'ok': True})
 
 
@@ -646,8 +566,7 @@ def pc_lib_publish():
 def lib_manifest():
     """Aktuelle Inhaltsliste (?kind=lib|game): Version, Zahlen, Download-Link (404, solange nichts gespiegelt ist)."""
     kind = _kind(request.args.get('kind', 'lib'))
-    with _db() as con:
-        info = _get(con, 'lib' if kind == 'lib' else 'lib_game')
+    info = get_store().get_lib_manifest(kind)
     if not info or not _b2():
         return jsonify({'message': 'Noch nichts gespiegelt'}), 404
     return jsonify({**info, 'kind': kind, 'url': _b2_url('GET', f"lib/{kind}/{info['version']}.json.z")})
@@ -674,17 +593,14 @@ def _guest_payload(info: dict) -> dict:
 @ultrasong_bp.route('/api/guest/status')
 @_client_or_admin
 def guest_status():
-    with _lock, _db() as con:
-        return jsonify(_guest_payload(_guest_info(con)))
+    return jsonify(_guest_payload(get_store().get_guest()))
 
 
 @ultrasong_bp.route('/api/guest/open', methods=['POST'])
 @_client_or_admin
 def guest_open():
     """Neuen Gast-Code erzeugen (ein alter Code wird dabei sofort ungueltig)."""
-    info = {'code': secrets.token_urlsafe(8), 'created': time.time()}
-    with _lock, _db() as con:
-        _put(con, 'guest', info)
+    info = get_store().set_guest(secrets.token_urlsafe(8), time.time())
     return jsonify(_guest_payload(info))
 
 
@@ -692,8 +608,7 @@ def guest_open():
 @_client_or_admin
 def guest_close():
     """Aktiven Gast-Code sofort schliessen: alle verbundenen Handys verlieren sofort den Zugriff."""
-    with _lock, _db() as con:
-        con.execute("DELETE FROM kv WHERE k='guest'")
+    get_store().clear_guest()
     return jsonify(_guest_payload({}))
 
 

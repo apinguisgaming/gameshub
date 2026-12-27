@@ -308,3 +308,114 @@ class GuestCodeTests(UltraSongTests):
         closed = self.user.post('/ultrasong/api/guest/close', headers=CLIENT).get_json()
         self.assertFalse(closed['active'])
         self.assertEqual(anon.get('/ultrasong/api/state', headers={'X-Guest-Code': code2}).status_code, 401)
+
+
+class StoreAbstractionTests(unittest.TestCase):
+    """Tests fuer UltraSongStore / SQLiteUltraSongStore sowie DB/FILES-Overrides und set_store()."""
+
+    def test_sqlite_store_direct(self):
+        from pathlib import Path
+        from games.singleplayer.ultrasong.store import (
+            CorruptZipError,
+            PCOfflineError,
+            RateLimitError,
+            SQLiteUltraSongStore,
+            SongNotFoundError,
+            StaleManifestError,
+            UploadOffsetError,
+            file_key,
+        )
+
+        with tempfile.TemporaryDirectory(prefix='ultrasong-store-') as tmp:
+            root = Path(tmp)
+            store = SQLiteUltraSongStore(db_path=root / 'u.db', files_dir=root / 'files', order_ttl=0.01)
+
+            # PC offline -> PCOfflineError
+            with self.assertRaises(PCOfflineError):
+                store.create_order('alice', 'search', {'q': 'test'})
+
+            # PC online + songs + cover
+            store.pc_sync(since=1.0, jobs=[{'k': 1}], songs=[{'name': 'A - B', 'size': 42, 'created': 10.0}])
+            store.save_cover('A - B', b'\xff\xd8jpg')
+            self.assertEqual(store.get_cover(file_key('A - B')), b'\xff\xd8jpg')
+            self.assertIsNone(store.get_cover('../etc/passwd'))
+
+            st = store.get_state()
+            self.assertTrue(st['pc']['online'])
+            self.assertEqual(len(st['songs']), 1)
+            self.assertEqual(st['songs'][0]['cover'], 1)
+
+            # SongNotFoundError + RateLimitError
+            with self.assertRaises(SongNotFoundError):
+                store.create_order('alice', 'fetch', {'names': ['Missing']}, require_known_songs=True)
+            oid = store.create_order('alice', 'search', {'q': 'ok'}, rate_limit=0)
+            self.assertEqual(store.get_order(oid), {'done': False})
+            with self.assertRaises(RateLimitError):
+                store.create_order('alice', 'search', {'q': 'too-many'}, rate_limit=0)
+
+            # Chunked upload errors & success
+            data = _song_zip()
+            store.append_upload_chunk('A - B', 0, data[:10], False)
+            with self.assertRaises(UploadOffsetError) as ctx:
+                store.append_upload_chunk('A - B', 3, b'x', False)
+            self.assertEqual(ctx.exception.expected_offset, 10)
+            with self.assertRaises(CorruptZipError):
+                store.append_upload_chunk('Bad', 0, b'not-a-zip', True)
+            store.append_upload_chunk('A - B', 10, data[10:], True)
+
+            uploads = store.get_local_uploads([file_key('A - B')])
+            self.assertIsNotNone(uploads)
+            self.assertEqual(len(uploads), 1)
+            with uploads[0].open_stream() as fh:
+                self.assertEqual(fh.read(), data)
+            store.delete_uploads(['A - B'])
+            self.assertIsNone(store.get_local_uploads([file_key('A - B')]))
+
+            # B2 upload metadata
+            store.record_b2_upload('A - B', f"songs/{file_key('A - B')}-1.zip", 123)
+            meta = store.get_uploads_by_keys([file_key('A - B')])
+            self.assertEqual(meta[0]['size'], 123)
+            self.assertIsNone(store.get_local_uploads([file_key('A - B')]))
+
+            # Manifests & stale version rejection
+            store.publish_lib_manifest('lib', {'version': 3, 'files': 1, 'bytes': 10, 'size': 5})
+            with self.assertRaises(StaleManifestError):
+                store.publish_lib_manifest('lib', {'version': 2, 'files': 1, 'bytes': 10, 'size': 5})
+            self.assertEqual(store.get_lib_manifest('lib')['version'], 3)
+            self.assertIsNone(store.get_lib_manifest('game'))
+
+            # Guest code lifecycle
+            self.assertEqual(store.get_guest(), {})
+            store.set_guest('abc123', 100.0)
+            self.assertEqual(store.get_guest()['code'], 'abc123')
+            store.clear_guest()
+            self.assertEqual(store.get_guest(), {})
+
+    def test_db_files_override_and_set_store(self):
+        from pathlib import Path
+        from games.singleplayer.ultrasong import routes
+        from games.singleplayer.ultrasong.store import SQLiteUltraSongStore
+
+        orig_db, orig_files = routes.DB, routes.FILES
+        with tempfile.TemporaryDirectory(prefix='ultrasong-override-') as tmp:
+            root = Path(tmp)
+            try:
+                routes.DB = root / 'override.db'
+                routes.FILES = root / 'override_files'
+                st = routes.get_store()
+                self.assertEqual(st.db_path, routes.DB)
+                self.assertEqual(st.files_dir, routes.FILES)
+
+                custom = SQLiteUltraSongStore(db_path=root / 'custom.db', files_dir=root / 'custom_files')
+                routes.set_store(custom)
+                self.assertIs(routes.get_store(), custom)
+                custom.set_guest('custom-code', 1.0)
+                client = app.test_client()
+                r = client.get('/ultrasong/api/guest/status', headers=CLIENT)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.get_json()['code'], 'custom-code')
+            finally:
+                routes.set_store(None)
+                routes.DB = orig_db
+                routes.FILES = orig_files
+                self.assertEqual(routes.get_store().db_path, Path(orig_db))
