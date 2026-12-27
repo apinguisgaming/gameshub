@@ -172,6 +172,30 @@ departure. An explicit departure can forfeit an active duel.
 Use `GameLobby.createRoomListController` for the room browser. Run the
 simulated Pusher, lobby and network tests with `node --test tests/room_sync.test.js`.
 
+### Adding a simultaneous round game
+
+Use Song Guesser as the first example. Its routes supply a state factory,
+public view and result records to `RoundBlueprint` in `engine/rounds.py`.
+The engine expects players, spectators, host, scores, status and a round
+with its own status. Give each new round a unique ID and send it as
+`round_id` with actions so delayed requests cannot affect the next round.
+
+Register game rules with `@blueprint.action(...)`. A handler takes state,
+username and request data. Mutate the state and return a dictionary, or
+return a Flask error response. Keep handlers free of external writes because
+the engine can rerun them after a concurrent submission. It commits results
+with the room and broadcasts the public view after a successful save.
+Use this design only when everyone can receive the same public view.
+
+Use `launch_round` for server timestamps. Song Guesser lets any player
+request `advance` after a deadline, so a connected guest can continue if
+the host goes offline. With no connected players, progression waits for
+the next request. The browser uses `watchRoom` with `renderActions`,
+`onPresence` and `onHeartbeat` to reconcile the same versioned state.
+
+When deploying this migration, finish active Song Guesser matches first
+and refresh open tabs. The new client uses the shared state-update event.
+
 ## Running Locally
 
 1. Install dependencies:

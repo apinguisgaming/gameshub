@@ -44,7 +44,8 @@ Every move, including a game-specific ability, goes through the engine. A game v
 
 - [x] Connect Four and Battleship share version-aware room watching, Pusher recovery, heartbeat, polling fallback, cleanup, room lists and invite-link copying.
 - [x] Verify stale updates, missed deltas, HTTP 409 recovery, late responses, polling intervals and lobby visibility with simulated events.
-- [ ] Migrate Song Guesser, Geo Bingo and Secret Hitler after covering each game's presence, timers, private views and custom events.
+- [x] Move Song Guesser to shared versioned snapshots, presence, heartbeat and polling recovery.
+- [ ] Migrate Geo Bingo and Secret Hitler after covering each game's presence, timers, private views and custom events.
 - [ ] Consolidate Pusher subscriptions, presence, cleanup, heartbeat, reconnect, full refresh, delta handling and custom events.
 - [ ] Measure idle requests, background tabs, redundant writes and worker behavior before tuning intervals.
 - [ ] Share themed room browser, creation, settings, invitation, lobby, player list and spectator components.
@@ -57,7 +58,8 @@ For each migration, compare existing behavior and verify two clients, a spectato
 - [x] Connect Four and Battleship use the shared duel engine for joins, actions, forfeits and results. See the [duel guide](README.md#adding-a-two-player-game).
 - [ ] Verify rematch and lobby controls in both browsers and assess which turn rules can be shared.
 - [ ] Battleship. Cover placement, fleet visibility, reconnects, commander abilities and separate board rendering.
-- [ ] Song Guesser. Deduplicate spectators and guesses, synchronize playback and rounds, separate the song library.
+- [x] Song Guesser. Deduplicate spectators and guesses, synchronize playback and rounds, and handle simultaneous answers through the [round engine](README.md#adding-a-simultaneous-round-game).
+- [ ] Song Guesser. Separate the song library and verify playback with deployed audio and live Pusher.
 - [ ] Geo Bingo. Make expiration safe across clients, review proof payloads, geographical caching, judging and Maps usage.
 - [ ] Secret Hitler last. Separate phases, role permissions, voting, legislation, executive powers and special events.
 
@@ -83,6 +85,9 @@ For each migration, compare existing behavior and verify two clients, a spectato
 - [ ] UltraSong. Separate orders, uploads, downloads, guest access and library sync. Measure polling before changing it.
 
 ## Verification log
+
+- 2026-12-27 — Checkpoint `470ced4` before the Song Guesser migration. 126 isolated Python tests passed with 12 warnings. All 13 Node tests passed with simulated Pusher, including presence authentication options and cleanup.
+- 2026-12-27 — Two local browser sessions with polling fallback verified Connect Four moves and departure, Battleship placement, fleet privacy, firing, reload and departure, and Song Guesser readiness, guessing, reveal, finish and lobby reset. Simulated a guest network interruption and reloaded after guessing. Both clients resumed within 0.05 seconds of the target in the silent audio test. Live Pusher and multiple production workers remain unverified.
 
 - 2026-12-23 — Shared duel browser client. 118 Python tests passed with 12 warnings. All 12 Node tests passed using mock requests, Pusher and timers. Visible subscribed rooms now schedule two routine state checks per minute, down from 20. This excludes heartbeats, reconnects and recovery requests. Live browser, Pusher and multi-worker checks remain open.
 

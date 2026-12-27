@@ -6,67 +6,35 @@
     'use strict';
 
     var cfg = window.GAMEHUB_CONFIG || {};
-    var pusherKey = cfg.pusherKey || "";
-    var pusherCluster = cfg.pusherCluster || "eu";
-    Pusher.logToConsole = false;
-
-    var pusher = new Pusher(pusherKey, {
-        cluster: pusherCluster,
-        channelAuthorization: {
-            endpoint: '/pusher/auth',
-            headersProvider: function () {
-                const token = window.GAMEHUB_TOKEN || sessionStorage.getItem('gamehub_token');
-                return token ? { 'X-Auth-Token': token } : {};
+    const mp = GameHub.multiplayer('song_guesser', {
+        renderActions: true,
+        fallbackInterval: 1000,
+        syncInterval: 8000,
+        heartbeatInterval: 30000,
+        onPresence: syncSongOnlineStatus,
+        onHeartbeat(reply, present) {
+            if (reply.room_closed) return showRoomBrowser();
+            if (!present && currentGameState) {
+                syncSongOnlineStatus(currentGameState.players.filter(p => !(reply.offline || []).includes(p)));
             }
         }
     });
-
-    pusher.connection.bind('state_change', function (states) {
-        console.log('%c[SongGuesser Pusher Connection]', 'color: #38d9a9; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;', states.current);
-    });
-
-
-    var channel = null;
-    var presenceChannel = null;
+    let phaseKey = '';
+    let readyTimer;
+    let playbackTimer;
     var currentRoomCode = "";
     var myName = (window.GAMEHUB_USER && window.GAMEHUB_USER.username) || (cfg.user && cfg.user.username) || "";
     var isHost = false;
     var currentGameState = null;
 
     var audio = null;
-    var audioUnlocked = false;
     var timerInterval = null;
-    var heartbeatTimer = null;
     var hasGuessed = false;
-    var roundStartTime = 0;
-    var nextAudio = new Audio();
-
     var roomListTimer = null;
     var lastLobbySig = "";
 
     // Setup global AJAX timeout (8s)
     $.ajaxSetup({ timeout: 8000 });
-
-    // Inject room_code automatically into all jQuery POST requests (auth token handled by tab-auth.js)
-    $.ajaxPrefilter(function (options, originalOptions, jqXHR) {
-        if (currentRoomCode && options.type && options.type.toUpperCase() === 'POST') {
-            if (typeof options.data === 'string') {
-                if (options.data.indexOf('room_code=') === -1) {
-                    options.data += (options.data ? '&' : '') + 'room_code=' + encodeURIComponent(currentRoomCode);
-                }
-            } else if (typeof FormData !== 'undefined' && options.data instanceof FormData) {
-                if (!options.data.has('room_code')) {
-                    options.data.append('room_code', currentRoomCode);
-                }
-            } else if (typeof options.data === 'object' && options.data !== null) {
-                if (!options.data.room_code) {
-                    options.data.room_code = currentRoomCode;
-                }
-            } else if (!options.data) {
-                options.data = 'room_code=' + encodeURIComponent(currentRoomCode);
-            }
-        }
-    });
 
     $(document).ready(function () {
         if (window.GAMEHUB_USER && window.GAMEHUB_USER.username) {
@@ -88,42 +56,34 @@
             showRoomBrowser();
         }
 
-        $('body').one('click', function () {
-            if (!audioUnlocked) {
-                audio.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAGZGF0YQAAAAA=";
-                audio.play().then(() => {
-                    audio.pause();
-                    audioUnlocked = true;
-                }).catch(e => console.log("Audio unlock"));
-            }
-        });
-
-        $(document).on('click', '.gamehub-back-btn', function () {
-            sessionStorage.removeItem('song_active_room');
-            if (currentRoomCode) {
-                let d = new FormData();
-                d.append('status', 'leaving');
-                d.append('room_code', currentRoomCode);
-                try { navigator.sendBeacon('/song-guesser/heartbeat', d); } catch(e) {}
-            }
-        });
+        $(document).on('click', '.gamehub-back-btn', () => sessionStorage.removeItem('song_active_room'));
     });
 
+    function stopPhase() {
+        clearInterval(timerInterval);
+        clearTimeout(readyTimer);
+        clearTimeout(playbackTimer);
+        $(audio).off('.round');
+        audio.pause();
+        $('#audio-overlay').hide();
+        $('.vinyl-container').removeClass('spinning');
+        phaseKey = '';
+    }
+
     function showRoomBrowser() {
-        stopHeartbeatLoop();
-        currentRoomCode = "";
+        mp.stopWatching();
+        stopPhase();
+        currentRoomCode = '';
+        currentGameState = null;
+        lastLobbySig = '';
         sessionStorage.removeItem('song_active_room');
-        window.location.hash = "";
+        window.location.hash = '';
         $('.screen').hide();
         $('#screen-room-browser').show();
         loadRoomList(false);
-        if (!roomListTimer) {
-            roomListTimer = setInterval(function () {
-                if ($('#screen-room-browser').is(':visible')) {
-                    loadRoomList(true);
-                }
-            }, 3000);
-        }
+        if (!roomListTimer) roomListTimer = setInterval(() => {
+            if (!document.hidden && !currentRoomCode) loadRoomList(true);
+        }, 3000);
     }
 
     function loadRoomList(silent) {
@@ -148,7 +108,7 @@
                                 <span class="room-code">${r.room_code}</span>
                                 <span class="room-status ${statusClass}">${statusText}</span>
                             </div>
-                            <div class="room-meta">Host: <strong>${r.host_username || 'Unbekannt'}</strong> • ${r.player_count}/12 Spieler</div>
+                            <div class="room-meta">Host: <strong>${r.host_username || 'Unbekannt'}</strong> • ${r.player_count}/${window.GAME_CONFIG.max_players} Spieler</div>
                         </div>
                         <button onclick="joinRoom('${r.room_code}')" class="btn-action btn-room-join">${btnText}</button>
                     </div>
@@ -160,16 +120,12 @@
         });
     }
 
-    function createRoom() {
-        $.post('/song-guesser/create_room', function (res) {
-            if (res.success && res.room_code) {
-                joinRoom(res.room_code);
-            } else {
-                alert(res.error || "Konnte Raum nicht erstellen.");
-            }
-        }).fail(function () {
-            alert("Serverfehler beim Erstellen.");
-        });
+    async function createRoom() {
+        try {
+            const reply = await mp.createRoom();
+            if (!reply.room_code) throw new Error(reply.error);
+            joinRoom(reply.room_code);
+        } catch { showToast('Raum konnte nicht erstellt werden.'); }
     }
 
     function joinRoomByInput() {
@@ -196,360 +152,89 @@
             });
     }
 
-    function bindPusherEvents() {
-        channel.bind('settings-update', function (data) {
-            if (data && data.settings) {
-                if (data.key === 'time_per_song' || !data.key) {
-                    updateControlVisuals('ctrl-time', data.settings.time_per_song);
-                }
-                if (data.key === 'total_songs' || !data.key) {
-                    updateControlVisuals('ctrl-count', data.settings.total_songs);
-                }
-                if (data.key === 'playlists' || !data.key) {
-                    const plNames = data.settings.playlists || [];
-                    $('.playlist-card').removeClass('selected');
-                    plNames.forEach(pl => {
-                        $(`.playlist-card[data-playlist="${pl}"]`).addClass('selected');
-                    });
-                    $('#pl-summary').text(plNames.length > 0 ? plNames.length + " AUSGEWÄHLT" : "ALLE (Standard)");
-                }
-                if (data.key === 'playlists_open' || !data.key) {
-                    if (typeof data.settings.playlists_open !== 'undefined') {
-                        togglePlaylists(data.settings.playlists_open, true);
-                    }
-                }
-            }
-        });
-
-        channel.bind('state-update', function (data) {
-            if (window.GameDelta) window.GameDelta.logUpdate('Song', data);
-            updateUI(data);
-        });
-
-        channel.bind('round-preload', function(data) {
-            if (!myName) return;
-            updateUI(data);
-
-            $('#options-container').empty();
-            $('#timer-display').text("LADEN...");
-            $('.vinyl-container').removeClass('spinning');
-
-            let song = data.round.current_song;
-
-            // Reuse nextAudio buffer if it matches current song URL
-            if (nextAudio && nextAudio.src === song.url) {
-                audio.src = nextAudio.src;
-            } else {
-                audio.src = song.url;
-            }
-
-            $(audio).one('loadedmetadata', function() {
-                audio.currentTime = song.offset || 0;
-            });
-
-            var readySent = false;
-            function sendPlayerReady() {
-                if (readySent) return;
-                readySent = true;
-                clearTimeout(fallback);
-                $(audio).off('canplaythrough', sendPlayerReady);
-                $.post('/song-guesser/player_ready');
-            }
-
-            let fallback = setTimeout(sendPlayerReady, 4000);
-            $(audio).one('canplaythrough', sendPlayerReady);
-            audio.load();
-
-            if (isHost) {
-                setTimeout(() => {
-                    $.post('/song-guesser/force_start');
-                }, 5000);
-            }
-        });
-
-        channel.bind('round-start', function (data) {
-            if (!myName) return;
-            if (data && data.scores) {
-                renderGameLeaderboard(data.scores, data.players || []);
-            }
-
-            hasGuessed = false;
-
-            const $container = $('#options-container');
-            $container.empty().removeClass('disabled');
-
-            let song = data.round.current_song;
-
-            song.options.forEach(opt => {
-                const $btn = $('<button></button>')
-                    .addClass('btn-option')
-                    .attr('id', 'btn-' + opt.id)
-                    .attr('data-id', opt.id)
-                    .text(opt.label)
-                    .on('click', function () {
-                        clickOption(opt.id);
-                    });
-                $container.append($btn);
-            });
-
-            if (audio.currentTime < song.offset) {
-                audio.currentTime = song.offset || 0;
-            }
-
-            // High-precision clock-calibrated synchronous playback across all devices
-            var serverStartTime = (data.round && data.round.start_time) ? data.round.start_time : (Date.now() / 1000);
-            var localTargetMs = (serverStartTime - clockOffset) * 1000;
-            var playDelayMs = Math.max(0, localTargetMs - Date.now());
-
-            setTimeout(function () {
-                let playPromise = audio.play();
-                if (playPromise !== undefined) {
-                    playPromise.catch(e => {
-                        $('#audio-overlay').css('display', 'flex');
-                    });
-                }
-                roundStartTime = Date.now();
-                $('.vinyl-container').addClass('spinning');
-                startLocalTimer(song.duration);
-            }, playDelayMs);
-        });
-
-        channel.bind('round-end', function (data) {
-            if (data && data.scores) {
-                renderGameLeaderboard(data.scores, data.players || []);
-            }
-            let correctId = data.round.reveal_answer;
-            let isLastRound = data.round.is_last_round;
-
-            let correctBtn = $(document.getElementById('btn-' + correctId));
-            if (correctBtn.length === 0) {
-                correctBtn = $(`.btn-option[data-id="${correctId}"]`);
-            }
-
-            $('.btn-option').prop('disabled', true);
-            correctBtn.addClass('correct');
-            $('.btn-option').not(correctBtn).addClass('wrong');
-
-            $('.vinyl-container').removeClass('spinning');
-            audio.pause();
-
-            if (data.round.preload_url) {
-                nextAudio.src = data.round.preload_url;
-                nextAudio.load();
-            }
-
-            let nextTime = 5;
-            let label = isLastRound ? "FINALE: " : "NEXT: ";
-            $('#timer-display').text(label + nextTime);
-
-            let intermission = setInterval(() => {
-                nextTime--;
-                if (nextTime > 0) {
-                    $('#timer-display').text(label + nextTime);
-                } else {
-                    clearInterval(intermission);
-                    $('#timer-display').text("LOADING...");
-                }
-            }, 1000);
-
-            if (isHost) {
-                setTimeout(() => {
-                    if (isLastRound) {
-                        $.post('/song-guesser/finish_game', { room_code: currentRoomCode });
-                    } else {
-                        $.post('/song-guesser/start_game', { room_code: currentRoomCode });
-                    }
-                }, 5000);
-            }
-        });
-
-        channel.bind('game-over', function (data) {
-            updateUI(data);
-        });
-
-        channel.bind('game-reset', function () {
-            console.log('%c[SongGuesser] In-Memory Game Reset', 'color: #51cf66; font-weight: bold;');
-            if (audio) {
-                audio.pause();
-                audio.currentTime = 0;
-            }
-            clearInterval(timerInterval);
-            hasGuessed = false;
-            $('#options-container').empty();
-            $('.vinyl-container').removeClass('spinning');
-            $('#timer-display').text('--:--');
-            if (currentGameState) {
-                currentGameState.status = 'lobby';
-                updateUI(currentGameState);
-            } else {
-                $('.screen').hide();
-                $('#screen-lobby').show();
-            }
-        });
+    async function action(name, data = {}) {
+        const code = currentRoomCode;
+        if (!code) return;
+        try {
+            const reply = await mp.action(code, name, data);
+            if (reply.error) throw new Error(reply.error);
+            return reply;
+        } catch (error) {
+            if (currentRoomCode === code) showToast(error.message || 'Verbindungsfehler');
+        }
     }
 
-    function startLocalTimer(duration) {
-        clearInterval(timerInterval);
-        let display = $('#timer-display');
-        let localStart = Date.now();
-
-        timerInterval = setInterval(() => {
-            let elapsed = (Date.now() - localStart) / 1000;
-            let timeLeft = duration - elapsed;
-
-            if (timeLeft <= 0) {
-                timeLeft = 0;
-                clearInterval(timerInterval);
-                audio.pause();
-                $('.vinyl-container').removeClass('spinning');
-
-                if (isHost) {
-                    $.post('/song-guesser/end_round', { room_code: currentRoomCode });
-                }
-            }
-
-            let s = Math.ceil(timeLeft);
-            display.text(`00:${s < 10 ? '0' + s : s}`);
-        }, 100);
-    }
-
-    function clickOption(id) {
-        if (hasGuessed) return;
-        hasGuessed = true;
-
-        let elapsed = 0;
-        if (roundStartTime > 0) {
-            elapsed = (Date.now() - roundStartTime) / 1000;
-        }
-
-        let btn = $(document.getElementById('btn-' + id));
-        if (btn.length === 0) {
-            btn = $(`.btn-option[data-id="${id}"]`);
-        }
-
-        btn.css('border-color', 'var(--c-white)').css('background', 'rgba(255,255,255,0.2)');
-        $('.btn-option').prop('disabled', true);
-
-        $.post('/song-guesser/submit_guess', { guess_id: id, elapsed: elapsed }, function (res) {
-            if (res.scores) {
-                renderGameLeaderboard(res.scores);
-            }
-            if (res.result === 'correct') {
-                btn.addClass('correct');
-                let pts = res.points || 0;
-                btn.append(`<div class="floating-points">+ ${pts}</div>`);
-                setTimeout(() => { btn.find('.floating-points').remove(); }, 1500);
-            } else {
-                btn.addClass('wrong');
-            }
-        }).fail(function () {
-            $('.btn-option').prop('disabled', false);
-            btn.css('border-color', '').css('background', '');
-            showToast("Antwort konnte nicht übermittelt werden.");
-        });
+    function serverNow() {
+        return Date.now() / 1000 + clockOffset;
     }
 
     function forceAudioPlay() {
-        $('#audio-overlay').hide();
-        audio.pause();
-        let playPromise = audio.play();
-        if (playPromise !== undefined) {
-            playPromise.catch(e => {
-                audio.load();
-            });
+        const round = currentGameState?.round;
+        if (!round || round.status !== 'playing' || serverNow() >= round.end_time) return;
+        const key = phaseKey;
+        // A newly attached source cannot reliably seek until its metadata has loaded.
+        function alignPlayback() {
+            if (phaseKey !== key || serverNow() >= round.end_time) return;
+            const target = (round.current_song.offset || 0) + Math.max(0, serverNow() - round.start_time);
+            if (Math.abs(audio.currentTime - target) > 0.2) audio.currentTime = target;
         }
+        if (audio.readyState >= 1) alignPlayback();
+        else $(audio).one('loadedmetadata.round', alignPlayback);
+        $(audio).one('playing.round', alignPlayback);
+        audio.play().then(() => {
+            if (phaseKey === key) $('#audio-overlay').hide();
+        }).catch(() => {
+            if (phaseKey === key) $('#audio-overlay').css('display', 'flex');
+        });
+    }
+
+    async function clickOption(id) {
+        const round = currentGameState?.round;
+        if (hasGuessed || round?.status !== 'playing' || serverNow() < round.start_time ||
+            serverNow() >= round.end_time || !currentGameState.players.includes(myName)) return;
+        const key = phaseKey;
+        hasGuessed = true;
+        $('.btn-option').prop('disabled', true);
+        const reply = await action('submit_guess', { guess_id: id, round_id: round.id });
+        if (key !== phaseKey) return;
+        if (!reply) {
+            hasGuessed = false;
+            $('.btn-option').prop('disabled', false);
+            return;
+        }
+        const btn = $(document.getElementById('btn-' + id));
+        if (reply.result === 'correct') {
+            btn.addClass('correct').append($('<div class="floating-points">').text('+ ' + reply.points));
+            setTimeout(() => btn.find('.floating-points').remove(), 1500);
+        } else if (reply.result === 'wrong') btn.addClass('wrong');
     }
 
     function joinRoom(code) {
         code = code.toUpperCase().trim();
         currentRoomCode = code;
-        if (roomListTimer) { clearInterval(roomListTimer); roomListTimer = null; }
+        clearInterval(roomListTimer);
+        roomListTimer = null;
         sessionStorage.setItem('song_active_room', code);
         window.location.hash = code;
-        $('#song-lobby-code').text(code);
-        $('.active-room-display').text(code);
+        $('#song-lobby-code, .active-room-display').text(code);
         calibrateClock();
-
-        if (channel) {
-            channel.unbind_all();
-            pusher.unsubscribe(channel.name);
-        }
-        console.log('%c[SongGuesser] Subscribing:', 'color: #ffd43b; font-weight: bold; background: #2a2200; padding: 2px 6px; border-radius: 3px;', 'song_guesser-' + code);
-        channel = pusher.subscribe('song_guesser-' + code);
-        channel.bind('pusher:subscription_succeeded', function () {
-            console.log('%c[SongGuesser] Pusher Channel verbunden! ✅', 'color: #51cf66; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;');
-        });
-        bindPusherEvents();
-
-
-        if (presenceChannel) {
-            try {
-                presenceChannel.unbind_all();
-                pusher.unsubscribe(presenceChannel.name);
-            } catch(e) {}
-            presenceChannel = null;
-        }
-        try {
-            presenceChannel = pusher.subscribe('presence-song_guesser-' + code);
-            presenceChannel.bind('pusher:subscription_succeeded', function(members) {
-                let online = [];
-                members.each(function(m) {
-                    if (m.info && m.info.username) online.push(m.info.username);
-                });
-                syncSongOnlineStatus(online);
-            });
-            presenceChannel.bind('pusher:member_added', function(member) {
-                if (member.info && member.info.username) {
-                    $(`#p-row-${member.info.username}`).removeClass('offline');
-                }
-            });
-            presenceChannel.bind('pusher:member_removed', function(member) {
-                if (member.info && member.info.username) {
-                    $(`#p-row-${member.info.username}`).addClass('offline');
-                }
-            });
-        } catch(e) {}
-
-        $.post('/song-guesser/join_game', { room_code: code }, function (data) {
-            if (data.error) {
-                alert(data.error);
-                showRoomBrowser();
-            } else {
-                updateUI(data);
-                startHeartbeatLoop();
-            }
-        }).fail(function () {
-            alert("Verbindungsfehler beim Beitreten.");
+        mp.joinRoom(code).then(reply => {
+            if (code !== currentRoomCode) return;
+            if (reply.error) throw new Error(reply.error);
+            mp.watchRoom(code, updateUI);
+        }).catch(error => {
+            if (code !== currentRoomCode) return;
+            showToast(error.message);
             showRoomBrowser();
         });
     }
 
     function leaveGame() {
-        sessionStorage.removeItem('song_active_room');
-        window.location.hash = "";
-        let code = currentRoomCode;
-        currentRoomCode = "";
-        if (channel) {
-            try {
-                channel.unbind_all();
-                pusher.unsubscribe(channel.name);
-            } catch(e) {}
-            channel = null;
-        }
-        if (presenceChannel) {
-            try {
-                presenceChannel.unbind_all();
-                pusher.unsubscribe(presenceChannel.name);
-            } catch(e) {}
-            presenceChannel = null;
-        }
-        if (code) {
-            $.post('/song-guesser/leave_game', { room_code: code }).always(function () {
-                showRoomBrowser();
-            });
-        } else {
-            showRoomBrowser();
-        }
+        const code = currentRoomCode;
+        currentRoomCode = '';
+        stopPhase();
+        if (code) mp.leaveRoom(code).finally(showRoomBrowser);
+        else showRoomBrowser();
     }
 
     function confirmLeaveGame() {
@@ -581,83 +266,24 @@
         code = code.replace(/[^A-Za-z0-9]/g, '').toUpperCase().trim();
         if (!code || code === '----') return;
 
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(code).then(function () {
-                showToast("Raumcode kopiert: " + code);
-            }).catch(function () {
-                fallbackCopy(code);
-            });
-        } else {
-            fallbackCopy(code);
-        }
+        GameLobby.copyCode(code, () => showToast("Raumcode kopiert: " + code),
+            () => showToast("Code: " + code));
     }
 
-    function fallbackCopy(code) {
-        try {
-            let $temp = $('<input>').val(code).appendTo('body').select();
-            document.execCommand('copy');
-            $temp.remove();
-            showToast("Raumcode kopiert: " + code);
-        } catch (e) {
-            showToast("Code: " + code);
-        }
-    }
-
-    function startGame() {
-        const minPlayers = (window.GAME_CONFIG && window.GAME_CONFIG.min_players) || 2;
-        if (currentGameState && currentGameState.players && currentGameState.players.length < minPlayers) {
-            alert(`⚠️ Mindestens ${minPlayers} Spieler erforderlich!`);
-            return;
-        }
-        const selected = [];
-        $('.playlist-card.selected').each(function () {
-            selected.push($(this).data('playlist') || $(this).text().trim());
-        });
-
-        $.post('/song-guesser/update_settings', { key: 'playlists', value: selected.join(','), room_code: currentRoomCode }, function () {
-            $.post('/song-guesser/start_game', { room_code: currentRoomCode }, function (response) {
-                if (response.error) {
-                    alert("⚠️ START FAILED: " + response.error);
-                }
-            }).fail(function (xhr) {
-                alert("⚠️ Start fehlgeschlagen: " + ((xhr.responseJSON && xhr.responseJSON.error) || xhr.statusText));
-            });
-        }).fail(function (xhr) {
-            alert("⚠️ Einstellungen konnten nicht gespeichert werden: " + ((xhr.responseJSON && xhr.responseJSON.error) || xhr.statusText));
-        });
+    async function startGame() {
+        const selected = $('.playlist-card.selected').map(function () {
+            return $(this).data('playlist') || $(this).text().trim();
+        }).get();
+        const saved = await action('update_settings', { key: 'playlists', value: selected.join(',') });
+        if (saved) await action('start_game');
     }
 
     function resetGame() {
-        if (!isHost && !confirm("Möchtest du das Spiel abbrechen und zur Lobby zurückkehren?")) return;
-        let code = currentRoomCode;
-        $.post('/song-guesser/reset_game', { room_code: code }, function () {
-            if (code) {
-                $.post('/song-guesser/join_game', { room_code: code }, function (data) {
-                    if (data && !data.error) updateUI(data);
-                });
-            }
-        }).fail(function () {
-            leaveGame();
-        });
+        if (isHost) action('reset_game');
     }
 
-    function updateSetting(key, val) {
-        if (!isHost && key !== 'playlists_open') {
-            console.warn("[updateSetting] Blocked: current client is not host.", { myName: myName, currentRoomCode: currentRoomCode });
-            return;
-        }
-        if (key === 'time_per_song') updateControlVisuals('ctrl-time', val);
-        if (key === 'total_songs') updateControlVisuals('ctrl-count', val);
-        console.log("[updateSetting] Sending update:", key, val, "for room:", currentRoomCode);
-        $.post('/song-guesser/update_settings', { key: key, value: val, room_code: currentRoomCode }, function (res) {
-            if (res.error) {
-                console.error("[updateSetting] Server returned error:", res.error);
-            } else {
-                console.log("[updateSetting] Server success:", res);
-            }
-        }).fail(function (xhr) {
-            console.error("[updateSetting] Request failed:", xhr.status, xhr.responseText);
-        });
+    function updateSetting(key, value) {
+        if (isHost || key === 'playlists_open') action('update_settings', {key, value});
     }
 
     function togglePlaylist(el) {
@@ -704,12 +330,8 @@
 
     function updateUI(data) {
         if (!data) return;
-        if (window.GameDelta) {
-            currentGameState = window.GameDelta.apply(currentGameState, data);
-            data = currentGameState;
-        } else {
-            currentGameState = data;
-        }
+        currentGameState = data;
+        if (data.status === 'lobby' || data.status === 'finished') stopPhase();
         if (!myName && window.GAMEHUB_USER && window.GAMEHUB_USER.username) {
             myName = window.GAMEHUB_USER.username;
         }
@@ -840,30 +462,85 @@
             $('#round-counter').text(`ROUND ${cur} / ${max}`);
         }
 
-        if (data.round && data.round.status === 'playing' && data.round.current_song) {
-            if (audio.paused && !audio.ended) {
-                let serverStartTime = data.round.start_time;
-                let now = Date.now() / 1000;
+        const round = data.round;
+        if (!round?.current_song) return;
+        const phase = data.status === 'reveal' ? 'reveal' : round.status;
+        const key = [round.id, round.number, phase].join(':');
+        if (phaseKey === key) {
+            if (round.answered?.includes(myName)) {
+                hasGuessed = true;
+                $('.btn-option').prop('disabled', true);
+            }
+            return;
+        }
+        stopPhase();
+        phaseKey = key;
+        const song = round.current_song;
+        const participant = data.players.includes(myName);
+        hasGuessed = !participant || !!round.answered?.includes(myName);
+        const container = $('#options-container').empty().removeClass('disabled');
+        const label = $('#timer-display');
+        let deadline;
 
-                let timePassed = Math.max(0, now - serverStartTime);
-                let timeRemaining = data.round.current_song.duration - timePassed;
-
-                if (timeRemaining > 0) {
-                    audio.src = data.round.current_song.url;
-                    audio.currentTime = data.round.current_song.offset + timePassed;
-
-                    let playPromise = audio.play();
-                    if (playPromise !== undefined) {
-                        playPromise.catch(e => {
-                            $('#audio-overlay').css('display', 'flex');
-                        });
-                    }
-
+        if (phase === 'preloading') {
+            label.text('LADEN...');
+            deadline = round.ready_deadline || serverNow() + 5;
+            let sent = false;
+            function ready() {
+                if (sent || !participant || phaseKey !== key) return;
+                sent = true;
+                action('player_ready', {round_id: round.id});
+            }
+            $(audio).one('canplaythrough.round', ready);
+            readyTimer = setTimeout(ready, 4000);
+            audio.src = song.url;
+            audio.load();
+        } else {
+            for (const opt of song.options) {
+                const btn = $('<button>').addClass('btn-option').attr('id', 'btn-' + opt.id)
+                    .attr('data-id', opt.id).text(opt.label).prop('disabled', true)
+                    .on('click', () => clickOption(opt.id));
+                if (phase === 'reveal') btn.addClass(String(opt.id) === String(round.reveal_answer) ? 'correct' : 'wrong');
+                container.append(btn);
+            }
+            if (phase === 'reveal') {
+                deadline = round.next_at || serverNow();
+                if (round.preload_url) audio.src = round.preload_url;
+            } else {
+                deadline = round.end_time;
+                if (audio.getAttribute('src') !== song.url) audio.src = song.url;
+                playbackTimer = setTimeout(() => {
+                    if (key !== phaseKey || serverNow() >= deadline) return;
+                    $('.btn-option').prop('disabled', hasGuessed);
                     $('.vinyl-container').addClass('spinning');
-                    startLocalTimer(timeRemaining);
-                }
+                    forceAudioPlay();
+                }, Math.max(0, (round.start_time - serverNow()) * 1000));
             }
         }
+
+        // Deadlines come from the server. A second player can take over if the host disappears.
+        let advancing = false;
+        let retryAt = deadline;
+        function tick() {
+            const now = serverNow();
+            const remaining = Math.max(0, Math.ceil(deadline - now));
+            if (phase === 'playing') label.text('00:' + String(Math.min(song.duration, remaining)).padStart(2, '0'));
+            if (phase === 'reveal') label.text((round.is_last_round ? 'FINALE: ' : 'NEXT: ') + remaining);
+            if (now < deadline) return;
+            if (phase === 'playing') {
+                audio.pause();
+                $('#audio-overlay').hide();
+                $('.btn-option').prop('disabled', true);
+                $('.vinyl-container').removeClass('spinning');
+            }
+            if (participant && !advancing && now >= retryAt + (isHost ? 0 : 1)) {
+                advancing = true;
+                retryAt = now + 2;
+                action('advance', {round_id: round.id}).finally(() => { advancing = false; });
+            }
+        }
+        timerInterval = setInterval(tick, 150);
+        tick();
     }
 
     function renderResult(data) {
@@ -917,72 +594,6 @@
             }
         });
     }
-
-    function sendHeartbeat() {
-        if (!myName || !currentRoomCode) return;
-        let hbUrl = currentRoomCode ? ('/song-guesser/' + currentRoomCode + '/heartbeat') : '/song-guesser/heartbeat';
-        $.post(hbUrl, { status: 'active', room_code: currentRoomCode }, function (res) {
-            if (res.room_closed) {
-                showRoomBrowser();
-                return;
-            }
-            if (res.offline && (!presenceChannel || !presenceChannel.subscribed)) {
-                $('.player-row').removeClass('offline');
-                res.offline.forEach(p => { $(`#p-row-${p}`).addClass('offline'); });
-            }
-            if (res.state) {
-                if (res.state.status === 'lobby') {
-                    updateUI(res.state);
-                } else if (res.state.status === 'finished') {
-                    if ($('#screen-result').is(':hidden')) {
-                        updateUI(res.state);
-                    }
-                } else if (res.state.status === 'playing') {
-                    if ($('#screen-game').is(':hidden')) {
-                        updateUI(res.state);
-                    } else if (res.state.scores) {
-                        renderGameLeaderboard(res.state.scores, res.state.players || []);
-                    }
-                }
-            }
-        });
-    }
-
-    function startHeartbeatLoop() {
-        if (heartbeatTimer) return;
-        sendHeartbeat();
-        heartbeatTimer = setInterval(sendHeartbeat, 30000);
-    }
-
-    function stopHeartbeatLoop() {
-        if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-    }
-
-    document.addEventListener("visibilitychange", function () {
-        if (document.visibilityState === 'hidden') {
-            stopHeartbeatLoop();
-            if (myName && currentRoomCode) {
-                let d = new FormData();
-                d.append('status', 'leaving');
-                d.append('room_code', currentRoomCode);
-                navigator.sendBeacon('/song-guesser/heartbeat', d);
-            }
-        } else if (document.visibilityState === 'visible') {
-            if (myName && currentRoomCode) {
-                startHeartbeatLoop();
-                $.post('/song-guesser/join_game', { room_code: currentRoomCode });
-            }
-        }
-    });
-
-    $(window).on('beforeunload', function () {
-        if (myName && currentRoomCode) {
-            let d = new FormData();
-            d.append('status', 'leaving');
-            d.append('room_code', currentRoomCode);
-            navigator.sendBeacon('/song-guesser/heartbeat', d);
-        }
-    });
 
     // Expose functions for inline HTML event handlers
     window.createRoom = createRoom;

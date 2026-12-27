@@ -151,6 +151,8 @@
                         if (reply.state) {
                             if (session && reply.state._room_version < currentState?._room_version) {
                                 reply.state = currentState;
+                            } else if (session && options.renderActions) {
+                                session.accept(reply.state);
                             } else {
                                 currentState = reply.state;
                             }
@@ -164,14 +166,18 @@
                     const config = window.GAMEHUB_CONFIG;
                     if (!window.Pusher || !config?.pusherKey) return null;
                     if (!window.pusherClient) {
+                        const authHeaders = () => {
+                            const token = GameHub.auth.getToken();
+                            return token ? { 'X-Auth-Token': token } : {};
+                        };
                         window.pusherClient = new window.Pusher(config.pusherKey, {
                             cluster: config.pusherCluster || 'eu',
+                            // Song Guesser loads Pusher 7.0, which uses the legacy auth options.
+                            authEndpoint: '/pusher/auth',
+                            auth: { headers: authHeaders() },
                             channelAuthorization: {
                                 endpoint: '/pusher/auth',
-                                headersProvider() {
-                                    const token = GameHub.auth.getToken();
-                                    return token ? { 'X-Auth-Token': token } : {};
-                                }
+                                headersProvider: authHeaders
                             }
                         });
                     }
@@ -209,10 +215,17 @@
                 // Own all timers and listeners for one room. No move is ever retried.
                 watchRoom: function (roomCode, render, onExtraEvent) {
                     this.stopWatching();
-                    let timer, channel, connection;
+                    let timer, channel, connection, presence;
                     let busy = false, pending = false, subscribed = false;
-                    const session = { refresh, stop };
+                    const session = { refresh, stop, accept };
                     watcher = session;
+
+                    function accept(state) {
+                        if (watcher !== session || !state || state.error ||
+                            state._room_version <= currentState?._room_version) return;
+                        currentState = state;
+                        render(state);
+                    }
 
                     async function refresh() {
                         if (watcher !== session || document.hidden) return;
@@ -227,9 +240,7 @@
                             });
                             if (!response.ok) return;
                             const state = await response.json();
-                            if (watcher !== session || state.error || state._room_version <= currentState?._room_version) return;
-                            currentState = state;
-                            render(state);
+                            accept(state);
                         } catch (error) {
                             console.warn('[GameHub] Room refresh failed', error);
                         } finally {
@@ -246,7 +257,7 @@
                         clearInterval(timer);
                         timer = setInterval(() => {
                             if (!busy) refresh();
-                        }, live ? 30000 : 3000);
+                        }, live ? (options.syncInterval || 30000) : (options.fallbackInterval || 3000));
                     }
                     function connectionChanged({ current }) {
                         if (current !== 'connected' && subscribed) schedule(false);
@@ -254,11 +265,19 @@
                     function stop() {
                         clearInterval(timer);
                         connection?.unbind('state_change', connectionChanged);
+                        if (presence) {
+                            presence.unbind_all();
+                            window.pusherClient.unsubscribe(presence.name);
+                        }
                         document.removeEventListener('visibilitychange', refresh);
                         window.removeEventListener('online', refresh);
                     }
 
-                    this.startHeartbeat(roomCode);
+                    this.startHeartbeat(roomCode, options.heartbeatInterval, options.onHeartbeat && (reply => {
+                        if (watcher !== session) return;
+                        accept(reply.state);
+                        options.onHeartbeat(reply, !!presence?.subscribed);
+                    }));
                     schedule(false);
                     document.addEventListener('visibilitychange', refresh);
                     window.addEventListener('online', refresh);
@@ -272,6 +291,19 @@
                                 refresh();
                             });
                             channel.bind('pusher:subscription_error', () => schedule(false));
+                            if (options.onPresence) {
+                                presence = window.pusherClient.subscribe(`presence-${gameId}-${roomCode}`);
+                                const report = () => {
+                                    const users = [];
+                                    presence.members.each(member => {
+                                        if (member.info?.username) users.push(member.info.username);
+                                    });
+                                    options.onPresence(users);
+                                };
+                                for (const event of ['subscription_succeeded', 'member_added', 'member_removed']) {
+                                    presence.bind('pusher:' + event, report);
+                                }
+                            }
                         }
                     } catch (error) {
                         console.warn('[GameHub] Using polling', error);
@@ -287,7 +319,7 @@
                     currentState = null;
                 },
 
-                startHeartbeat: function (roomCode, intervalMs) {
+                startHeartbeat: function (roomCode, intervalMs, onReply) {
                     this.stopHeartbeat();
                     const interval = intervalMs || 15000;
                     let sending = false;
@@ -295,9 +327,10 @@
                         if (sending) return;
                         sending = true;
                         try {
-                            await GameHub.auth.fetch(`${prefix}/${roomCode}/heartbeat`, {
+                            const response = await GameHub.auth.fetch(`${prefix}/${roomCode}/heartbeat`, {
                                 method: 'POST', ...requestOptions()
                             });
+                            if (response.ok && onReply) onReply(await response.json());
                         } catch {
                             // Keep the next scheduled attempt after network loss.
                         } finally {

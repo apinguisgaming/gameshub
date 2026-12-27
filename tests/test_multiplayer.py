@@ -341,3 +341,120 @@ def test_last_player_leave_rechecks_roster_before_deleting(monkeypatch):
     assert room.state()["players"] == ["Guest"]
     assert room.state()["host"] == "Guest"
     assert ok(guest.get(room.url + "/state"))["status"] == "lobby"
+
+
+@pytest.mark.parametrize("action", ["force_start", "finish_game", "reset_game", "end_round"])
+def test_song_guesser_nonhost_actions_forbidden(action):
+    room = Room("song_guesser")
+    room.start()
+    guest = client("Player1")
+    before = room.state()
+    assert before["round"]["status"] == "preloading"
+    assert guest.post(f"{room.url}/{action}").status_code == 403
+    assert room.state() == before
+
+
+def test_song_guesser_spectator_actions_forbidden():
+    room = Room("song_guesser")
+    room.start()
+    viewer = room.join("Viewer")
+    before = room.state()
+    assert before["round"]["status"] == "preloading"
+    assert viewer.post(room.url + "/player_ready").status_code == 403
+    assert room.state() == before
+    ok(room.host.post(room.url + "/player_ready"))
+    ok(client("Player1").post(room.url + "/player_ready"))
+    playing = room.state()
+    assert playing["round"]["status"] == "playing"
+    assert viewer.post(room.url + "/submit_guess", json={"guess_id": playing["round"]["correct_answer"]}).status_code == 403
+    assert room.state() == playing
+
+
+def test_song_guesser_ready_starts_round_once():
+    room = Room("song_guesser")
+    room.start()
+    guest = client("Player1")
+    assert room.state()["round"]["status"] == "preloading"
+    ok(room.host.post(room.url + "/player_ready"))
+    assert room.state()["round"]["status"] == "preloading"
+    ok(guest.post(room.url + "/player_ready"))
+    started = room.state()
+    assert started["round"]["status"] == "playing"
+    start_time = started["round"]["start_time"]
+    assert start_time > 0
+    ok(room.host.post(room.url + "/player_ready"))
+    ok(guest.post(room.url + "/player_ready"))
+    assert room.state()["round"]["status"] == "playing"
+    assert room.state()["round"]["start_time"] == start_time
+
+
+def test_song_simultaneous_answers_and_duplicate(monkeypatch, isolated_game):
+    from games.multiplayer.song_guesser import routes
+    room = Room("song_guesser")
+    room.start()
+    guest = client("Player1")
+    ok(room.host.post(room.url + "/force_start"))
+    current = room.state()["round"]
+    data = {"guess_id": current["correct_answer"], "round_id": current["id"]}
+    monkeypatch.setattr(routes, "time", Mock(time=lambda: current["start_time"] + 1))
+    db = storage.get_storage()
+    original = db.load_versioned_lobby
+    first_version = original("song_guesser", room.code)[1]
+    loaded = Barrier(2, timeout=5)
+
+    def synchronized_read(*args):
+        snapshot = original(*args)
+        if snapshot[1] == first_version:
+            loaded.wait()
+        return snapshot
+
+    isolated_game.trigger.reset_mock()
+    with monkeypatch.context() as race, ThreadPoolExecutor(max_workers=2) as pool:
+        race.setattr(db, "load_versioned_lobby", synchronized_read)
+        guesses = [pool.submit(browser.post, room.url + "/submit_guess", json=data)
+                   for browser in (room.host, guest)]
+        replies = [ok(guess.result()) for guess in guesses]
+    assert all(reply["result"] == "correct" for reply in replies)
+    assert abs(replies[0]["points"] - replies[1]["points"]) == 25
+    assert set(room.state()["round"]["guesses"]) == {"Host", "Player1"}
+    before = room.state()
+    repeated = ok(guest.post(room.url + "/submit_guess", json=data))
+    assert repeated["result"] == "already_guessed"
+    assert room.state() == before
+    assert isolated_game.trigger.call_count == 2
+    for view in [repeated["state"], ok(guest.get(room.url + "/state"))]:
+        assert "guesses" not in view["round"] and "played_songs" not in view
+        assert view["round"]["correct_answer"] is None
+
+
+def test_song_deadlines_recovery_and_single_result(monkeypatch):
+    from games.multiplayer.song_guesser import routes
+    room = Room("song_guesser")
+    guest = room.join("Guest")
+    ok(room.host.post(room.url + "/update_settings", json={"key": "total_songs", "value": 1}))
+    ok(room.host.post(room.url + "/start_game"))
+    current = room.state()["round"]
+    token = {"round_id": current["id"]}
+    now = current["ready_deadline"] - 1
+    monkeypatch.setattr(routes, "time", Mock(time=lambda: now))
+    ok(guest.post(room.url + "/advance", json=token))
+    assert room.state()["round"]["status"] == "preloading"
+    now += 2
+    ok(guest.post(room.url + "/advance", json=token))
+    playing = room.state()["round"]
+    assert playing["status"] == "playing"
+    now = playing["end_time"]
+    late = ok(guest.post(room.url + "/submit_guess", json={**token, "guess_id": playing["correct_answer"]}))
+    assert late["result"] == "inactive"
+    ok(guest.post(room.url + "/advance", json=token))
+    assert room.state()["status"] == "reveal"
+    now = room.state()["round"]["next_at"]
+    for _ in range(2):
+        ok(guest.post(room.url + "/advance", json=token))
+    assert room.state()["status"] == "finished"
+    db = storage.get_storage()
+    assert db.get_stats(db.get_user_by_username("Guest")["id"], "song_guesser")["games_played"] == 1
+    ok(room.host.post(room.url + "/reset_game"))
+    ok(room.host.post(room.url + "/start_game"))
+    assert guest.post(room.url + "/player_ready", json=token).status_code == 409
+    assert not room.state()["round"]["ready_players"]

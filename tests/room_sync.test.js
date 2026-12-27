@@ -328,6 +328,29 @@ test('shared duel lobby deduplicates loads, escapes names and pauses in backgrou
     assert.equal(env.document.listenerCount() + env.window.listenerCount(), 0);
 });
 
+test('optional presence authenticates, reports membership and detaches on cleanup', async () => {
+    const env = createEnv();
+    const reports = [];
+    const mp = env.GameHub.multiplayer('song_guesser', {
+        onPresence: names => reports.push([...names])
+    });
+    await mp.watchRoom('ABCD', () => {});
+    const options = env.getPusher().options;
+    assert.equal(options.authEndpoint, '/pusher/auth');
+    assert.equal(options.auth.headers['X-Auth-Token'], 'test-token');
+    assert.equal(options.channelAuthorization.headersProvider()['X-Auth-Token'], 'test-token');
+    const channel = env.getChannel('presence-song_guesser-ABCD');
+    const users = ['alice', 'bob'];
+    channel.members = { each: fn => users.forEach(username => fn({ info: { username } })) };
+    channel.emit('pusher:subscription_succeeded');
+    users.pop();
+    channel.emit('pusher:member_removed');
+    assert.deepEqual(reports, [['alice', 'bob'], ['alice']]);
+    mp.stopWatching();
+    assert.equal(channel.listenerCount(), 0);
+    assert.ok(env.unsubscribed.includes(channel.name));
+});
+
 test('a stale action triggers recovery without replaying the move', async () => {
     const env = createEnv();
     const mp = env.GameHub.multiplayer('connect_four');

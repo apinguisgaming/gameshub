@@ -6,7 +6,6 @@ import random
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from config import DATA_DIR
-from engine.heartbeat import process_heartbeat
 
 DATA_FILE = str(DATA_DIR / 'song_data.json')
 
@@ -230,48 +229,17 @@ def get_client_safe_state(state: Dict[str, Any]) -> Dict[str, Any]:
     """Returns a client-safe snapshot of state with confidential answers sanitized."""
     safe = copy.deepcopy(state)
 
+    safe.pop('played_songs', None)
+    safe.pop('next_round_cache', None)
+    if safe.get('round', {}).get('active'):
+        current = safe['round']
+        current['answered'] = list(current.pop('guesses', {}))
+        current.pop('solved_by', None)
+        current['correct_answer'] = None
+
     # In lobby status, omit empty round runtime fields and played songs to keep payloads tiny
     if safe.get('status') == 'lobby':
         safe.pop('round', None)
-        safe.pop('played_songs', None)
         safe.pop('last_active', None)
-    else:
-        # Sanitize active answer so client cannot inspect DOM/network packets
-        if safe.get('round', {}).get('active'):
-            safe['round']['correct_answer'] = None
-
-    # CRITICAL CHEAT FIX: Never leak next round song in Pusher update!
-    if 'next_round_cache' in safe:
-        del safe['next_round_cache']
 
     return safe
-
-
-def handle_heartbeat(
-    state: Dict[str, Any],
-    room_code: str,
-    player_name: str,
-    force_offline: bool = False
-) -> Tuple[Dict[str, Any], List[str], List[str]]:
-    """Heartbeat processing for Song Guesser using shared heartbeat manager."""
-    hb_result = process_heartbeat(
-        game_id='song',
-        room_code=room_code,
-        username=player_name,
-        force_offline=force_offline,
-        kick_threshold=300.0,
-        offline_threshold=45.0
-    )
-
-    kicked = hb_result.kicked_players
-    for p in kicked:
-        if p in state.get('players', []):
-            state['players'].remove(p)
-        if p in state.get('spectators', []):
-            state['spectators'].remove(p)
-        if p in state.get('scores', []):
-            del state['scores'][p]
-        if p == state.get('host'):
-            state['host'] = state['players'][0] if state.get('players') else None
-
-    return state, hb_result.offline_players, kicked
