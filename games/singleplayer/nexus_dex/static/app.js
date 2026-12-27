@@ -31,7 +31,13 @@ const VERSION_TO_WALKTHROUGH = {
     'Scarlet': 'sv', 'Violet': 'sv'
 };
 
-let allPokemon =[], generationMeta = {}, typeData =[], movesData = {}, encounterData = {}, translationsData = {}, locationOrderData = {};
+let allPokemon =[], generationMeta = {}, typeData =[], movesData = {}, encounterData = null, translationsData = {}, locationOrderData = {};
+let encounterDataPromise = null;
+let activeStageToken = 0;
+let activeEncountersRenderToken = 0;
+let saveDebounceTimer = null;
+let pendingCloudSave = null;
+const CLOUD_SAVE_DEBOUNCE_MS = 800;
 let activeGens = new Set(['1', '2', '3', '4', '5', '6', '7', '8', '9']);
 let activeTypeChart = 'gen6+';
 let selectedVersion = null, currentLang = 'en', searchQuery = '', typeFilter = null, currentPage = 'pokedex';
@@ -176,21 +182,38 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         return res.join(' ');
     }
 
+    async function ensureEncounterData() {
+        if (encounterData !== null) return encounterData;
+        if (encounterDataPromise) return encounterDataPromise;
+        encounterDataPromise = fetch('/static/nexus_dex/EncounterData.json')
+            .then(r => {
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                return r.json();
+            })
+            .then(data => {
+                encounterData = data || {};
+                return encounterData;
+            })
+            .catch(err => {
+                encounterDataPromise = null;
+                throw err;
+            });
+        return encounterDataPromise;
+    }
+
     async function loadAllData() {
         loadingIndicator.classList.add('visible');
         try {
-            const [p, t, m, e, tr, lo] = await Promise.all([
+            const [p, t, m, tr, lo] = await Promise.all([
                 fetch('/static/nexus_dex/PokemonData.json').then(r => r.json()),
                 fetch('/static/nexus_dex/TypeData.json').then(r => r.json()),
                 fetch('/static/nexus_dex/MovesData.json').then(r => r.json()),
-                fetch('/static/nexus_dex/EncounterData.json').then(r => r.json()),
                 fetch('/static/nexus_dex/Translations.json').then(r => r.json()),
                 fetch('/static/nexus_dex/LocationOrder.json').then(r => r.json())
             ]);
             generationMeta = p[0].generation; allPokemon = p.slice(1).filter(x => x.name && x.number); typeData = t; translations = tr; locationOrderData = lo;
             let rm = (m.moves && m.moves.length) ? m.moves[0] : m; movesData = {};
             for (const [k, v] of Object.entries(rm)) { v.originalName = k; movesData[k.toLowerCase().replace(/[^a-z0-9]/g, '')] = v; }
-            encounterData = e;
         } catch (e) { console.error(e); }
         loadingIndicator.classList.remove('visible');
     }
@@ -228,7 +251,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         const t = getEffectiveTypes(p);
         c.style.setProperty('--card-accent', TYPE_COLORS[t[0]] || TYPE_COLORS.Normal);
         c.innerHTML = `<span class="card-number">#${padNumber(p.number)}</span>
-            <div class="img-wrap"><img class="poke-img" loading="lazy" src="${getSpriteUrl(p)}" onerror="this.src='/static/sprites/pokemon/generation-9/${padNumber(p.number)}.png'"></div>
+            <div class="img-wrap"><img class="poke-img" loading="lazy" decoding="async" src="${getSpriteUrl(p)}" onerror="this.src='/static/sprites/pokemon/generation-9/${padNumber(p.number)}.png'"></div>
             <div class="poke-name">${trPoke(p.name)}</div>
             <div class="types">${t.map(x => `<span class="type-pill ${getTypeBgClass(x)}">${trType(x)}</span>`).join('')}</div>`;
         c.addEventListener('click', () => openStage(p));
@@ -326,7 +349,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         let h = `<div class="evo-flow">`;
         for (let i = 0; i < chain.length; i++) {
             const s = chain[i], curr = s.name === p.name ? 'current' : '';
-            h += `<div class="evo-card ${curr}" data-name="${s.name}"><img src="${getSpriteUrl(s)}"><span>${trPoke(s.name)}</span></div>`;
+            h += `<div class="evo-card ${curr}" data-name="${s.name}"><img loading="lazy" decoding="async" src="${getSpriteUrl(s)}"><span>${trPoke(s.name)}</span></div>`;
             if (i < chain.length - 1) { const ns = chain[i + 1]; h += `<div class="evo-arrow">→<div class="evo-req">${ns.evolutionLevel ? `${trUi('Lv.')||'Lv.'} ${ns.evolutionLevel}` : (ns.evolutionReq ? trReq(ns.evolutionReq) : (ns.evoCondition || 'Evolves'))}</div></div>`; }
         }
         h += '</div>'; $('bento-evo').innerHTML = h;
@@ -362,10 +385,27 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         } r();
     }
 
-     function renderBentoEncounters(p) {
+     async function renderBentoEncounters(p) {
+        const container = $('bento-encounters');
+        if (!container) return;
+        const token = ++activeStageToken;
+        if (encounterData === null) {
+            container.innerHTML = `<div class="loading-indicator visible" style="display:flex; padding:24px 0;"><div class="spinner"></div></div>`;
+            try {
+                await ensureEncounterData();
+            } catch (err) {
+                console.error('Failed to load EncounterData.json', err);
+                if (token !== activeStageToken) return;
+                container.innerHTML = `<div style="opacity:0.75;padding:20px;display:flex;align-items:center;gap:12px;"><span>${trUi("Failed to load encounter data.") || "Failed to load encounter data."}</span><button type="button" class="pill-btn" id="bento-enc-retry">${trUi("Retry") || "Retry"}</button></div>`;
+                const retryBtn = $('bento-enc-retry');
+                if (retryBtn) retryBtn.onclick = () => renderBentoEncounters(p);
+                return;
+            }
+            if (token !== activeStageToken) return;
+        }
         const sl = p.name.toLowerCase().replace(/[♀♂\s'-]/g, '');
         let locs = encounterData[sl] || encounterData[p.name.split('-')[0].toLowerCase()] || {};
-        if (!Object.keys(locs).length) { $('bento-encounters').innerHTML = '<div style="opacity:0.5;padding:20px">No wild encounters documented.</div>'; return; }
+        if (!Object.keys(locs).length) { container.innerHTML = '<div style="opacity:0.5;padding:20px">No wild encounters documented.</div>'; return; }
 
         const normSelected = selectedVersion ? selectedVersion.toLowerCase().replace(/[\s'-]/g, '') : null;
         const sortedVersions = Object.keys(locs).sort((a, b) => {
@@ -419,12 +459,28 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
     }
 
     // ---- Encounters Page Logic ----
-    function renderEncountersPage() {
+    async function renderEncountersPage() {
         const container = $('encounters-container');
         if (!container) return;
         if (!selectedVersion) {
             container.innerHTML = `<div class="enc-empty-state"><h3 style="opacity:0.6; text-align:center; padding: 40px;">${trUi("Please select a Version from the top menu to view wild encounters.") || "Please select a Version from the top menu to view wild encounters."}</h3></div>`;
             return;
+        }
+
+        const token = ++activeEncountersRenderToken;
+        if (encounterData === null) {
+            container.innerHTML = `<div class="loading-indicator visible" style="display:flex; padding:40px 0;"><div class="spinner"></div></div>`;
+            try {
+                await ensureEncounterData();
+            } catch (err) {
+                console.error('Failed to load EncounterData.json', err);
+                if (token !== activeEncountersRenderToken) return;
+                container.innerHTML = `<div class="enc-empty-state" style="text-align:center; padding:40px;"><h3 style="opacity:0.75; margin-bottom:16px;">${trUi("Failed to load encounter data.") || "Failed to load encounter data."}</h3><button type="button" class="pill-btn" id="enc-page-retry">${trUi("Retry") || "Retry"}</button></div>`;
+                const retryBtn = $('enc-page-retry');
+                if (retryBtn) retryBtn.onclick = () => renderEncountersPage();
+                return;
+            }
+            if (token !== activeEncountersRenderToken || !selectedVersion) return;
         }
 
         if (lastEncVersion !== selectedVersion) {
@@ -490,7 +546,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
                     condHtml = `<div class="enc-conditions">${e.conditions.map(c => `<span class="enc-cond-tag">${trCond(c) || c}</span>`).join('')}</div>`;
                 }
                 html += `<div class="route-enc-item" ${e.pokemon ? `onclick="window.openStageByNum(${e.pokemon.number})"` : ''}>
-                    ${pImg ? `<img src="${pImg}" loading="lazy">` : ''}
+                    ${pImg ? `<img src="${pImg}" loading="lazy" decoding="async">` : ''}
                     <div class="rei-info">
                         <div class="rei-name">${pName}</div>
                         <div class="rei-method">${trMeth(e.method)}</div>
@@ -544,10 +600,12 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         if (tabs) tabs.style.display = (selectedVersion && currentPage === 'encounters') ? 'flex' : 'none';
 
         if (selectedVersion) {
-            if (activeGameTab === 'walkthrough') {
-                loadAndRenderWalkthrough();
-            } else {
-                renderEncountersPage();
+            if (currentPage === 'encounters') {
+                if (activeGameTab === 'walkthrough') {
+                    loadAndRenderWalkthrough();
+                } else {
+                    renderEncountersPage();
+                }
             }
         } else {
             renderEncountersPage();
@@ -871,7 +929,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
             s.className = `orb-slot ${p ? 'filled' : 'empty'}`; s.draggable = !!p;
             if (p) {
                 s.style.borderColor = TYPE_COLORS[getEffectiveTypes(p)[0]];
-                s.innerHTML = `<img src="${getSpriteUrl(p)}"><div class="remove-btn">✕</div>`;
+                s.innerHTML = `<img loading="lazy" decoding="async" src="${getSpriteUrl(p)}"><div class="remove-btn">✕</div>`;
                 s.onclick = (e) => { if (e.target.classList.contains('remove-btn')) { team[i] = null; saveData(); showToast(p.name + " removed."); renderTeamSlots(); } else openStage(p); };
                 s.ondragstart = e => { e.dataTransfer.setData('text/plain', i); s.classList.add('dragging'); };
                 s.ondragend = () => s.classList.remove('dragging');
@@ -915,7 +973,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         g.innerHTML = pcBox.map((p, i) => {
             const t = getEffectiveTypes(p);
             return `<div class="pc-item" onclick="pcClick(${i})">
-                <img src="${getSpriteUrl(p)}" loading="lazy">
+                <img src="${getSpriteUrl(p)}" loading="lazy" decoding="async">
                 <span class="pc-item-name">${trPoke(p.name)}</span>
                 <div class="pc-item-types">${t.map(x => `<span class="type-pill ${getTypeBgClass(x)}">${trType(x)}</span>`).join('')}</div>
             </div>`;
@@ -1027,6 +1085,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         const gameTabs = $('game-hub-tabs');
         if (typeBar) typeBar.style.display = p === 'pokedex' ? 'flex' : 'none';
         if (gameTabs) gameTabs.style.display = (p === 'encounters' && selectedVersion) ? 'flex' : 'none';
+        if (p === 'encounters') updateGameHub();
     }
 
 
@@ -1076,21 +1135,60 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         return 'nexus_dex_save_' + uname;
     }
 
-    function saveData() {
-        const data = { lang: currentLang, gens:[...activeGens], teamNums: team.map(p => p ? p.number : null), boxNums: pcBox.map(p => p.number), selectedVersion: selectedVersion };
-        const key = getNexusSaveKey();
-        localStorage.setItem(key, JSON.stringify(data));
-        const token = window.GAMEHUB_TOKEN || sessionStorage.getItem('gamehub_token');
+    function sendCloudSave(payload, keepalive = false) {
+        if (!payload) return;
         try {
+            if (keepalive) {
+                if (window.GameHub && window.GameHub.auth && typeof window.GameHub.auth.fetch === 'function') {
+                    window.GameHub.auth.fetch('/api/save/nexus_dex', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ state: payload }),
+                        keepalive: true
+                    }).catch(() => {});
+                    return;
+                }
+            } else if (window.GameHub && window.GameHub.storage && typeof window.GameHub.storage.save === 'function') {
+                window.GameHub.storage.save('nexus_dex', payload).catch(() => {});
+                return;
+            }
+            const token = window.GAMEHUB_TOKEN || sessionStorage.getItem('gamehub_token');
             fetch('/api/save/nexus_dex', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     ...(token ? {'X-Auth-Token': token} : {})
                 },
-                body: JSON.stringify({ state: data })
+                body: JSON.stringify({ state: payload }),
+                ...(keepalive ? { keepalive: true } : {})
             }).catch(() => {});
         } catch (e) {}
+    }
+
+    function flushCloudSave(keepalive = false) {
+        if (saveDebounceTimer !== null) {
+            clearTimeout(saveDebounceTimer);
+            saveDebounceTimer = null;
+        }
+        if (pendingCloudSave !== null) {
+            const payload = pendingCloudSave;
+            pendingCloudSave = null;
+            sendCloudSave(payload, keepalive);
+        }
+    }
+
+    function saveData() {
+        const data = { lang: currentLang, gens:[...activeGens], teamNums: team.map(p => p ? p.number : null), boxNums: pcBox.map(p => p.number), selectedVersion: selectedVersion };
+        const key = getNexusSaveKey();
+        localStorage.setItem(key, JSON.stringify(data));
+        pendingCloudSave = data;
+        if (saveDebounceTimer !== null) clearTimeout(saveDebounceTimer);
+        saveDebounceTimer = setTimeout(() => {
+            saveDebounceTimer = null;
+            const payload = pendingCloudSave;
+            pendingCloudSave = null;
+            sendCloudSave(payload, false);
+        }, CLOUD_SAVE_DEBOUNCE_MS);
     }
 
     let _nexusCloudChecked = false;
@@ -1110,9 +1208,12 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
 
             if (!_nexusCloudChecked) {
                 _nexusCloudChecked = true;
-                fetch('/api/save/nexus_dex', {
-                    headers: token ? {'X-Auth-Token': token} : {}
-                }).then(r => r.json()).then(cloud => {
+                const cloudPromise = (window.GameHub && window.GameHub.storage && typeof window.GameHub.storage.load === 'function')
+                    ? window.GameHub.storage.load('nexus_dex')
+                    : fetch('/api/save/nexus_dex', {
+                        headers: token ? {'X-Auth-Token': token} : {}
+                    }).then(r => r.json());
+                cloudPromise.then(cloud => {
                     if (cloud && cloud.state && Object.keys(cloud.state).length > 0) {
                         localStorage.setItem(key, JSON.stringify(cloud.state));
                         applyNexusSaveData(cloud.state);
@@ -1244,6 +1345,11 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         $('drawer-close').onclick = () => $('pc-drawer-overlay').classList.remove('active');
 
         window.onscroll = () => { if (currentPage === 'pokedex' && grid.getBoundingClientRect().bottom < window.innerHeight + 400) renderNextBatch(); };
+
+        window.addEventListener('pagehide', () => flushCloudSave(true));
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) flushCloudSave(true);
+        });
     }
 
     init();
