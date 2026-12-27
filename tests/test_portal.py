@@ -22,7 +22,7 @@ def test_portal_sections_preserve_links_and_game_types():
     assert 'Lokal (3-12)' in sections['multiplayer']
     assert next(g for g in games if g.id == 'impostor').game_type == 'singleplayer'
     assert 'Nexus<br>Dex' in sections['tools']
-    assert 'Tiefenfeuer' in sections['singleplayer']
+    assert 'Gothic<br>Survivors' in sections['singleplayer']
 
 
 def test_hidden_games_and_empty_sections_are_omitted():

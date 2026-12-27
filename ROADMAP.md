@@ -84,7 +84,6 @@ For each migration, compare existing behavior and verify two clients, a spectato
 - [ ] Gothic Survivors. Measure allocations, HUD refreshes, paused rendering, collisions and off-screen work.
 - [ ] Impostor. Consolidate timers, improve reload recovery and share saves and word caching.
 - [ ] Song Seeker. Prevent stale cloud restores, cache metadata and separate music integration from round logic.
-- [ ] Tiefenfeuer. Check offline updates, successful-response caching, cache cleanup and editable build sources.
 - [ ] UltraSong. Separate orders, uploads, downloads, guest access and library sync. Measure polling before changing it.
 
 ## Verification log

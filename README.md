@@ -65,7 +65,6 @@ A unified, modular Flask gaming platform with single sign-on, multi-room multipl
 │       ├── nexus_dex/
 │       ├── pokemon_tower/
 │       ├── song_seeker/
-│       ├── tiefenfeuer/
 │       └── ultrasong/
 │
 ├── storage/                 # Storage Adapter Layer

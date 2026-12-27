@@ -17,7 +17,7 @@ def test_existing_game_ids_are_preserved():
     assert {
         "battleship", "connect_four", "geo_bingo", "secret_hitler", "song_guesser",
         "gothic_survivors", "impostor", "nexus_dex", "pokemon_tower", "song_seeker",
-        "tiefenfeuer", "ultrasong",
+        "ultrasong",
     } <= GAMES.keys()
 
 
@@ -61,13 +61,9 @@ def test_game_page_and_static_url(game_id, signed_in):
             assert response.data == asset.read_bytes()
 
 
-def test_additional_pages_and_offline_scope(signed_in):
+def test_additional_pages(signed_in):
     for path in ("/pokemon-tower/editor", "/gothic-survivors/creator"):
         assert signed_in.get(path).status_code == 200
-    with signed_in.get("/tiefenfeuer/sw.js") as response:
-        assert response.status_code == 200
-        assert response.cache_control.no_cache
-        assert response.data == (app.extensions["game_roots"]["tiefenfeuer"] / "static/sw.js").read_bytes()
 
 
 def test_local_card_uses_its_own_game_namespace(tmp_path, monkeypatch):
