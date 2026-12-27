@@ -2,6 +2,7 @@
 import logging
 import os
 from flask import Flask, render_template, session, request, jsonify, send_from_directory
+from werkzeug.middleware.proxy_fix import ProxyFix
 from config import (SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER, GOOGLE_MAPS_API_KEY,
                     get_pusher_client, pusher_publisher_available)
 from storage import get_storage
@@ -15,6 +16,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__, static_folder=None)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.secret_key = SECRET_KEY
 app.json.sort_keys = False
 
@@ -31,22 +33,35 @@ with app.app_context():
 # ==========================================
 #         STATIC FILE SERVING
 # ==========================================
+_STATIC_ASSET_CACHE_EXTS = frozenset({
+    '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.ico', '.json',
+    '.mp3', '.ogg', '.wav', '.woff', '.woff2',
+})
+
+
+def _static_max_age(filename: str):
+    """Cache static media/sprite/json assets for 24h; keep default behavior for JS/CSS."""
+    _, ext = os.path.splitext(filename.lower())
+    return 86400 if ext in _STATIC_ASSET_CACHE_EXTS else None
+
+
 @app.route('/static/<path:filename>', endpoint='static')
 def serve_static(filename: str):
     """Serves static files from root static/ or registered game packages."""
+    max_age = _static_max_age(filename)
     static_root = os.path.join(app.root_path, 'static')
     root_file = os.path.join(static_root, filename)
     if os.path.isfile(root_file):
-        return send_from_directory(static_root, filename)
+        return send_from_directory(static_root, filename, max_age=max_age)
 
     parts = filename.split('/', 1)
     if len(parts) == 2:
         game_id, rel_path = parts
         root = app.extensions['game_roots'].get(game_id)
         if root is not None:
-            return send_from_directory(root / 'static', rel_path)
+            return send_from_directory(root / 'static', rel_path, max_age=max_age)
 
-    return send_from_directory(static_root, filename)
+    return send_from_directory(static_root, filename, max_age=max_age)
 
 # ==========================================
 #         CORE BLUEPRINT REGISTRATION

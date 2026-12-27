@@ -5,9 +5,9 @@ import os
 import random
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from config import DATA_DIR
+from config import BUNDLED_DATA_DIR
 
-DATA_FILE = str(DATA_DIR / 'song_data.json')
+DATA_FILE = str(BUNDLED_DATA_DIR / 'song_data.json')
 
 
 def get_initial_state() -> Dict[str, Any]:

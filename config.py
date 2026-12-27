@@ -20,7 +20,8 @@ if _env_file.exists():
     except Exception:
         pass
 
-DATA_DIR = Path(os.environ.get('DATA_DIR', BASE_DIR / 'data'))
+BUNDLED_DATA_DIR = BASE_DIR / 'data'
+DATA_DIR = Path(os.environ.get('DATA_DIR', BUNDLED_DATA_DIR))
 STATIC_DIR = BASE_DIR / 'static'
 TEMPLATES_DIR = BASE_DIR / 'templates'
 GAMES_DIR = BASE_DIR / 'games'
@@ -49,13 +50,21 @@ GOOGLE_MAPS_API_KEY = os.environ.get('GOOGLE_MAPS_API_KEY', '')
 
 
 # Detect PythonAnywhere environment and configure outbound proxy
-IS_PYTHONANYWHERE = bool(
-    os.environ.get('PYTHONANYWHERE_DOMAIN') or 
-    os.environ.get('PYTHONANYWHERE_SITE') or 
-    Path('/etc/pythonanywhere').exists() or
-    Path('/home/gameshub').exists() or
-    (Path('/home').exists() and Path('/var/www').exists())
-)
+def detect_pythonanywhere(env=None, path_exists=None) -> bool:
+    """Detects PythonAnywhere without false-positives on generic Linux containers."""
+    env = os.environ if env is None else env
+    if env.get('K_SERVICE'):
+        return False
+    exists = (lambda p: Path(p).exists()) if path_exists is None else path_exists
+    return bool(
+        env.get('PYTHONANYWHERE_DOMAIN') or
+        env.get('PYTHONANYWHERE_SITE') or
+        exists('/etc/pythonanywhere') or
+        exists('/home/gameshub')
+    )
+
+
+IS_PYTHONANYWHERE = detect_pythonanywhere()
 
 def _apply_proxy():
     if IS_PYTHONANYWHERE:
