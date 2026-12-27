@@ -1,0 +1,12 @@
+.git/
+tests/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+data/gamehub.db*
+data/ultrasong.db*
+data/maps_requests.log
+data/imposter_state.json
+data/logs/
+data/ultrasong/

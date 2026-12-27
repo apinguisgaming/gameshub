@@ -1,4 +1,5 @@
 """Google Maps request tracking and structured logging service."""
+import json
 import os
 import logging
 from datetime import datetime, timezone
@@ -61,27 +62,42 @@ def record_maps_request(
     clean_page = (page or req.path or '/geo-bingo/').strip()
     clean_action = (action or 'map_load').strip()
 
-    # 1. Structured File Logging
-    try:
-        os.makedirs(MAPS_LOG_DIR, exist_ok=True)
-        # Escape quotes in user agent and username for safe line parsing
-        safe_ua = user_agent.replace('"', '\\"')
-        safe_user = username.replace('"', '\\"')
-        safe_page = clean_page.replace('"', '\\"')
-        safe_action = clean_action.replace('"', '\\"')
+    # 1. Structured Logging (stdout JSON on Cloud Run, file log on PythonAnywhere/local)
+    if os.environ.get('K_SERVICE'):
+        payload = {
+            'severity': 'INFO',
+            'event': 'maps_request',
+            'timestamp': ts_formatted,
+            'username': username,
+            'ip_address': ip_address,
+            'page': clean_page,
+            'action': clean_action,
+            'user_agent': user_agent,
+        }
+        if details is not None:
+            payload['details'] = details
+        logger.info(json.dumps(payload, ensure_ascii=False))
+    else:
+        try:
+            os.makedirs(MAPS_LOG_DIR, exist_ok=True)
+            # Escape quotes in user agent and username for safe line parsing
+            safe_ua = user_agent.replace('"', '\\"')
+            safe_user = username.replace('"', '\\"')
+            safe_page = clean_page.replace('"', '\\"')
+            safe_action = clean_action.replace('"', '\\"')
 
-        log_line = (
-            f"[{ts_formatted}] USER=\"{safe_user}\" "
-            f"IP=\"{ip_address}\" "
-            f"PAGE=\"{safe_page}\" "
-            f"ACTION=\"{safe_action}\" "
-            f"UA=\"{safe_ua}\"\n"
-        )
+            log_line = (
+                f"[{ts_formatted}] USER=\"{safe_user}\" "
+                f"IP=\"{ip_address}\" "
+                f"PAGE=\"{safe_page}\" "
+                f"ACTION=\"{safe_action}\" "
+                f"UA=\"{safe_ua}\"\n"
+            )
 
-        with open(MAPS_LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(log_line)
-    except Exception as e:
-        logger.error(f"[MapsLogger] Failed writing to {MAPS_LOG_FILE}: {e}", exc_info=True)
+            with open(MAPS_LOG_FILE, 'a', encoding='utf-8') as f:
+                f.write(log_line)
+        except Exception as e:
+            logger.error(f"[MapsLogger] Failed writing to {MAPS_LOG_FILE}: {e}", exc_info=True)
 
     # 2. SQLite Database Persistence
     log_id = None
@@ -117,9 +133,22 @@ def log_maps_penalty(
     duration_str: str,
     reason: str
 ) -> None:
-    """Writes a formatted penalty event to maps_requests.log."""
+    """Writes a formatted penalty event to maps_requests.log (or stdout JSON on Cloud Run)."""
     now_utc = datetime.now(timezone.utc)
     ts_formatted = now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')
+    if os.environ.get('K_SERVICE'):
+        payload = {
+            'severity': 'WARNING',
+            'event': 'maps_penalty',
+            'timestamp': ts_formatted,
+            'username': username,
+            'ip_address': ip_address,
+            'strike': strike,
+            'duration': duration_str,
+            'reason': reason,
+        }
+        logger.info(json.dumps(payload, ensure_ascii=False))
+        return
     try:
         os.makedirs(MAPS_LOG_DIR, exist_ok=True)
         safe_user = username.replace('"', '\\"')

@@ -31,6 +31,7 @@ from flask import Blueprint, Response, abort, jsonify, redirect, render_template
 
 from apps.auth.decorators import get_current_user, is_admin
 from config import DATA_DIR
+from .firestore_store import HybridFirestoreUltraSongStore, get_ultrasong_config
 from .store import (
     CorruptZipError,
     LocalUpload,
@@ -58,10 +59,11 @@ YT_ID = re.compile(r'[\w-]{6,20}')
 
 _store: Optional[UltraSongStore] = None
 _default_sqlite_store: Optional[SQLiteUltraSongStore] = None
+_default_firestore_store: Optional[HybridFirestoreUltraSongStore] = None
 
 
 def set_store(store: Optional[UltraSongStore]) -> None:
-    """Inject a custom UltraSongStore (or pass None to revert to the default SQLite store)."""
+    """Inject a custom UltraSongStore (or pass None to revert to the default store)."""
     global _store
     _store = store
 
@@ -69,12 +71,22 @@ def set_store(store: Optional[UltraSongStore]) -> None:
 def get_store() -> UltraSongStore:
     """Return the active UltraSongStore.
 
-    When no custom store is injected, lazily returns a SQLiteUltraSongStore bound to
-    the current module-level DB and FILES paths (so test overrides of DATA_DIR/DB/FILES work).
+    When no custom store is injected:
+    - Uses HybridFirestoreUltraSongStore when STORAGE_BACKEND=firestore.
+    - Otherwise lazily returns a SQLiteUltraSongStore bound to the current module-level
+      DB and FILES paths (so test overrides of DATA_DIR/DB/FILES work).
     """
-    global _default_sqlite_store
+    global _default_sqlite_store, _default_firestore_store
     if _store is not None:
         return _store
+    if os.environ.get('STORAGE_BACKEND', '').lower() == 'firestore':
+        if _default_firestore_store is None:
+            _default_firestore_store = HybridFirestoreUltraSongStore(
+                online_s=ONLINE_S,
+                order_ttl=ORDER_TTL,
+                upload_keep_s=UPLOAD_KEEP_S,
+            )
+        return _default_firestore_store
     db_path = Path(DB)
     files_dir = Path(FILES)
     if (
@@ -98,7 +110,7 @@ LINK_S = 3600            # so lange gelten Upload- und Download-Links
 
 
 def _b2():
-    cfg = {k: os.environ.get('ULTRASONG_B2_' + k.upper(), '').strip() for k in ('bucket', 'endpoint', 'key_id', 'key')}
+    cfg = {k: get_ultrasong_config('ULTRASONG_B2_' + k.upper(), '').strip() for k in ('bucket', 'endpoint', 'key_id', 'key')}
     cfg['endpoint'] = re.sub(r'^https?://', '', cfg['endpoint']).rstrip('/')
     return cfg if all(cfg.values()) else None
 
@@ -131,7 +143,7 @@ def _b2_url(method: str, obj: str, filename: str = None) -> str:
 # --- Zugriff -------------------------------------------------------------------------------------------
 
 def _allowed_user() -> bool:
-    users = [u.strip().lower() for u in os.environ.get('ULTRASONG_USERS', '').split(',') if u.strip()]
+    users = [u.strip().lower() for u in get_ultrasong_config('ULTRASONG_USERS', '').split(',') if u.strip()]
     user = get_current_user()
     return bool(user) and (not users or str(user.get('username', '')).lower() in users)
 
@@ -143,7 +155,7 @@ GUEST_KINDS = ('search', 'lyrics', 'create')
 
 def _client() -> bool:
     """Anfrage von UltraStar Deluxe (X-Client-Key) statt aus dem Browser."""
-    key = os.environ.get('ULTRASONG_CLIENT_KEY', '')
+    key = get_ultrasong_config('ULTRASONG_CLIENT_KEY', '')
     given = request.headers.get('X-Client-Key', '')
     return bool(key and given) and hmac.compare_digest(given.encode(), key.encode())
 
@@ -205,7 +217,7 @@ def _client_or_admin(f):
 
 def _pc(f):
     def wrapped(*a, **kw):
-        key = os.environ.get('ULTRASONG_PC_KEY', '')
+        key = get_ultrasong_config('ULTRASONG_PC_KEY', '')
         given = request.headers.get('X-PC-Key', '')
         if not key or not hmac.compare_digest(given.encode(), key.encode()):
             abort(403)
