@@ -45,7 +45,8 @@ Every move, including a game-specific ability, goes through the engine. A game v
 - [x] Connect Four and Battleship share version-aware room watching, Pusher recovery, heartbeat, polling fallback, cleanup, room lists and invite-link copying.
 - [x] Verify stale updates, missed deltas, HTTP 409 recovery, late responses, polling intervals and lobby visibility with simulated events.
 - [x] Move Song Guesser to shared versioned snapshots, presence, heartbeat and polling recovery.
-- [ ] Migrate Geo Bingo and Secret Hitler after covering each game's presence, timers, private views and custom events.
+- [x] Move Geo Bingo to the shared client with member-specific HTTP views and version-only room notifications.
+- [ ] Migrate Secret Hitler after covering presence, timers, private views and custom events.
 - [ ] Consolidate Pusher subscriptions, presence, cleanup, heartbeat, reconnect, full refresh, delta handling and custom events.
 - [ ] Measure idle requests, background tabs, redundant writes and worker behavior before tuning intervals.
 - [ ] Share themed room browser, creation, settings, invitation, lobby, player list and spectator components.
@@ -60,7 +61,8 @@ For each migration, compare existing behavior and verify two clients, a spectato
 - [ ] Battleship. Cover placement, fleet visibility, reconnects, commander abilities and separate board rendering.
 - [x] Song Guesser. Deduplicate spectators and guesses, synchronize playback and rounds, and handle simultaneous answers through the [round engine](README.md#adding-a-simultaneous-round-game).
 - [ ] Song Guesser. Separate the song library and verify playback with deployed audio and live Pusher.
-- [ ] Geo Bingo. Make expiration safe across clients, review proof payloads, geographical caching, judging and Maps usage.
+- [x] Geo Bingo. Share round persistence, expiration, private proofs, concurrent submissions, judging, chat and results. Restore the review camera on reconnect.
+- [ ] Geo Bingo. Verify two browsers with live Maps and Pusher, measure Maps requests and review geographical caching.
 - [ ] Secret Hitler last. Separate phases, role permissions, voting, legislation, executive powers and special events.
 
 ## 6. Organization and developer workflow
@@ -85,6 +87,10 @@ For each migration, compare existing behavior and verify two clients, a spectato
 - [ ] UltraSong. Separate orders, uploads, downloads, guest access and library sync. Measure polling before changing it.
 
 ## Verification log
+
+- 2026-12-27 — Installed the missing Pusher client and pytest in the local Flask interpreter. The shared browser client stays on polling if the server cannot initialize Pusher. Geo Bingo checks once per second while visible in fallback mode. Three live version events reached an isolated WebSocket test channel. 136 isolated Python tests passed with 12 warnings and 16 Node tests passed. A full two-player latency check on PythonAnywhere remains open.
+
+- 2026-12-27 — Geo Bingo migration after checkpoint `825f823`. 134 isolated Python tests passed with 12 warnings. All 15 Node tests passed. Tests include concurrent photo saves, spectator permissions, personal snapshots, deadline recovery, disagreement chat, scoring, departure during judging and rematch. Simulated Maps and Pusher covered delayed SDK loading, camera restoration and private refreshes. Live services and multi-worker delivery remain open.
 
 - 2026-12-27 — Checkpoint `470ced4` before the Song Guesser migration. 126 isolated Python tests passed with 12 warnings. All 13 Node tests passed with simulated Pusher, including presence authentication options and cleanup.
 - 2026-12-27 — Two local browser sessions with polling fallback verified Connect Four moves and departure, Battleship placement, fleet privacy, firing, reload and departure, and Song Guesser readiness, guessing, reveal, finish and lobby reset. Simulated a guest network interruption and reloaded after guessing. Both clients resumed within 0.05 seconds of the target in the silent audio test. Live Pusher and multiple production workers remain unverified.

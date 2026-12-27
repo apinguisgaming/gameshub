@@ -607,3 +607,100 @@ test('leaveRoom stops heartbeat, polling, Pusher subscription, and cleans up lis
     assert.equal(env.stateCalls().length, stateAfterLeave);
     assert.equal(env.heartbeatCalls().length, heartbeatAfterLeave);
 });
+
+
+test('a configured browser key cannot suppress fallback when the publisher is missing', async () => {
+    const env = createEnv();
+    env.window.GAMEHUB_CONFIG.pusherAvailable = false;
+    const mp = env.GameHub.multiplayer('geo_bingo', { playerView: true, fallbackInterval: 1000 });
+    const versions = [];
+    await mp.watchRoom('ABCD', state => versions.push(state._room_version));
+    assert.equal(env.getPusher(), null);
+    env.setServerState(makeSnapshot(2));
+    await env.clock.advance(1000);
+    assert.deepEqual(versions, [1, 2]);
+    mp.stopWatching();
+});
+
+test('player views refresh on newer notifications without rendering shared data', async () => {
+    const env = createEnv();
+    const mp = env.GameHub.multiplayer('geo_bingo', { playerView: true });
+    const rendered = [];
+    await mp.watchRoom('ABCD', state => rendered.push(state));
+    const channel = env.getChannel('geo_bingo-ABCD');
+    env.setServerState(makeSnapshot(2, { proofs: { alice: 'private' } }));
+    channel.emit('state-update', { _room_version: 2 });
+    await env.clock.flush();
+    assert.equal(rendered.length, 2);
+    assert.equal(rendered[1].proofs.alice, 'private');
+    channel.emit('state-update', { _room_version: 2 });
+    await env.clock.flush();
+    assert.equal(env.fetchCalls.filter(c => c.url.endsWith('/state')).length, 2);
+    mp.stopWatching();
+});
+
+test('Geo Bingo rejoins judging before Maps loads and restores the current camera', async () => {
+    const clock = createClock();
+    const elements = new Map();
+    const element = () => ({
+        style: {}, classList: { add() {}, remove() {}, contains: () => false },
+        appendChild(child) { child.parentElement = this; }
+    });
+    const document = createListenerTarget({
+        getElementById(id) {
+            if (!elements.has(id)) elements.set(id, element());
+            return elements.get(id);
+        },
+        createElement: element,
+        querySelectorAll: () => []
+    });
+    const review = {
+        item_index: 0, target_player: 'alice', total_items: 3,
+        proof: { pano_id: 'photo', heading: 42, pitch: 7, zoom: 2 }
+    };
+    const state = {
+        room_code: 'ABCD', round_id: 'match', status: 'judging',
+        players: ['alice', 'bob'], active_review: review, server_time: 100
+    };
+    const actions = [];
+    let watching = false;
+    const mp = {
+        joinRoom: async () => state,
+        watchRoom() { watching = true; },
+        action(code, action, data) { actions.push({ code, action, data }); return {}; }
+    };
+    const context = {
+        document, console, location: { pathname: '/geo-bingo' },
+        GameHub: { multiplayer: () => mp },
+        GAMEHUB_CONFIG: { user: { username: 'bob' } },
+        sessionStorage: { getItem() {}, setItem() {} },
+        $: () => ({ ready() {} }),
+        fetch: async () => ({ status: 200, json: async () => ({ allowed: true }) }),
+        setTimeout: clock.setTimeout, clearInterval: clock.clearInterval
+    };
+    context.window = context;
+    const src = fs.readFileSync(path.join(ROOT, 'games/multiplayer/geo_bingo/static/game.js'), 'utf8');
+    vm.runInNewContext(src, context);
+    context.joinRoomDirect('ABCD');
+    await clock.flush();
+    assert.ok(watching);
+    const camera = {};
+    context.google = { maps: {
+        event: { trigger() {} },
+        StreetViewPanorama: class {
+            setOptions(opts) { camera.walk = opts.clickToGo; }
+            setPano(id) { camera.id = id; }
+            setPov(pov) { camera.heading = pov.heading; }
+            setZoom(zoom) { camera.zoom = zoom; }
+        }
+    }};
+    context.initGoogleMapsServices();
+    await clock.flush();
+    await clock.advance(100);
+    assert.deepEqual(camera, { walk: false, id: 'photo', heading: 42, zoom: 2 });
+    context.castVote(true);
+    assert.deepEqual(structuredClone(actions), [{
+        code: 'ABCD', action: 'submit_judgement',
+        data: { round_id: 'match', target_player: 'alice', item_idx: 0, approved: true }
+    }]);
+});

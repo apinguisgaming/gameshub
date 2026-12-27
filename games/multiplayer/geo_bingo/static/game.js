@@ -15,8 +15,16 @@
     let currentRoomCode = null;
     let currentUser = (window.GAMEHUB_CONFIG && window.GAMEHUB_CONFIG.user) ? window.GAMEHUB_CONFIG.user.username : 'Spieler';
     let gameState = null;
-    let pusherChannel = null;
-    let heartbeatInterval = null;
+    const mp = GameHub.multiplayer('geo_bingo', {
+        playerView: true,
+        renderActions: true,
+        fallbackInterval: 1000,
+        onHeartbeat(reply) {
+            if (reply.room_closed) exitRoom();
+        }
+    });
+    let serverOffset = 0;
+    let settingsQueue = Promise.resolve();
     let timerInterval = null;
 
     // Singleton Maps Objects
@@ -30,7 +38,6 @@
     // Initial Coordinates (Europe default)
     let currentLat = 48.8584;
     let currentLng = 2.2945;
-    let localMyProofs = {};
 
     // DOM Elements
     const screens = {
@@ -111,7 +118,7 @@
         const toast = document.createElement('div');
         toast.className = `geo-toast ${type}`;
         const icon = type === 'error' ? '🚫' : (type === 'success' ? '✅' : 'ℹ️');
-        toast.innerHTML = `<span>${icon}</span><span>${msg}</span>`;
+        toast.innerHTML = `<span>${icon}</span><span>${escapeHtml(msg)}</span>`;
         container.appendChild(toast);
         setTimeout(() => {
             toast.style.opacity = '0';
@@ -153,6 +160,7 @@
             screens[name].classList.add('active');
         }
 
+        if (name !== 'exploration') window.closeMapModal();
         if (name === 'exploration') {
             attachStreetViewToStage('exp-sv-stage');
             if (streetViewPanorama) {
@@ -171,6 +179,7 @@
                 }, 60);
             }
 
+            if (!gameState.players.includes(currentUser)) return;
             if (!isStartLocationChosen()) {
                 const modal = document.getElementById('map-modal');
                 if (!modal || !modal.classList.contains('active')) {
@@ -189,110 +198,33 @@
         }
     }
 
-    // Initialize Pusher Client with Logging enabled
-    var cfg = window.GAMEHUB_CONFIG || {};
-    var pusherKey = cfg.pusherKey || "";
-    var pusherCluster = cfg.pusherCluster || "eu";
-
-    if (window.Pusher) {
-        Pusher.logToConsole = false; // Interne unformatierte Pusher-Logs deaktivieren!
-    }
-
-    var pusher = (window.Pusher && pusherKey) ? new Pusher(pusherKey, {
-        cluster: pusherCluster,
-        channelAuthorization: {
-            endpoint: '/pusher/auth',
-            headersProvider: function () {
-                const token = window.GAMEHUB_TOKEN || sessionStorage.getItem('gamehub_token');
-                return token ? { 'X-Auth-Token': token } : {};
-            }
+    function receiveState(state) {
+        if (!currentRoomCode || state.room_code !== currentRoomCode) return;
+        serverOffset = state.server_time - Date.now() / 1000;
+        if (state.status === 'lobby' && gameState && gameState.status !== 'lobby') {
+            handleGameReset(state);
+            return;
         }
-    }) : null;
-
-    if (pusher) {
-        pusher.connection.bind('state_change', function (states) {
-            console.log('%c[GeoBingo Pusher Connection]', 'color: #38d9a9; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;', states.current);
-        });
+        gameState = state;
+        renderState(state);
     }
 
-    /**
-     * Room Lifecycle & Pusher Integration
-     */
-    function initPusher(code) {
-        if (!pusher) return;
+    async function sendAction(action, payload = {}) {
+        const code = currentRoomCode;
+        if (!code) return;
+        const reply = await mp.action(code, action, { ...payload, round_id: gameState?.round_id });
+        if (code === currentRoomCode && reply.error) throw new Error(reply.error);
+        return reply;
+    }
 
-        const channelName = `geo_bingo-${code}`;
-        if (pusherChannel) {
-            pusherChannel.unbind_all();
-            pusher.unsubscribe(pusherChannel.name);
+    window.createRoom = async function () {
+        try {
+            const reply = await mp.createRoom();
+            if (!reply.room_code) throw new Error(reply.error);
+            await enterRoom(reply.room_code);
+        } catch (error) {
+            showCustomAlert(error.message, 'FEHLER', '⚠️');
         }
-
-        console.log('%c[GeoBingo] Subscribing:', 'color: #ffd43b; font-weight: bold; background: #2a2200; padding: 2px 6px; border-radius: 3px;', channelName);
-        pusherChannel = pusher.subscribe(channelName);
-
-        pusherChannel.bind('pusher:subscription_succeeded', function () {
-            console.log('%c[GeoBingo] Pusher Channel verbunden! ✅', 'color: #51cf66; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;');
-        });
-
-        pusherChannel.bind('state-update', function (payload) {
-            if (window.GameDelta) {
-                window.GameDelta.logUpdate('GeoBingo', payload);
-                gameState = window.GameDelta.apply(gameState, payload);
-            } else {
-                gameState = payload;
-            }
-
-            // Falls die Erkundung läuft, stellen wir sicher, dass eigene gesicherte Proofs erhalten bleiben
-            if (gameState && gameState.status === 'playing' && gameState.phase === 'exploration') {
-                if (!gameState.proofs) gameState.proofs = {};
-                if (!gameState.proofs[currentUser]) gameState.proofs[currentUser] = {};
-                Object.assign(gameState.proofs[currentUser], localMyProofs);
-            } else if (gameState && gameState.status === 'lobby') {
-                localMyProofs = {};
-            }
-
-            renderState(gameState);
-        });
-
-        pusherChannel.bind('game-reset', function (payload) {
-            console.log('%c[GeoBingo Event: game-reset (In-Memory Rematch)]', 'color: #ff6b6b; font-weight: bold; background: #3a1a1a; padding: 2px 6px; border-radius: 3px;', payload);
-            handleGameReset(payload ? payload.state : null);
-        });
-
-        pusherChannel.bind('chat-message', function (msg) {
-            if (gameState) {
-                if (!gameState.chat_messages) gameState.chat_messages = [];
-                gameState.chat_messages.push(msg);
-                renderChatMessages();
-            }
-        });
-    }
-
-
-
-    function startHeartbeat(code) {
-        if (heartbeatInterval) clearInterval(heartbeatInterval);
-        heartbeatInterval = setInterval(() => {
-            if (!currentRoomCode) return;
-            $.post(`/geo-bingo/${currentRoomCode}/heartbeat`, { room_code: currentRoomCode }, function (res) {
-                if (res && res.state) {
-                    gameState = res.state;
-                    renderState(gameState);
-                }
-            });
-        }, 15000);
-    }
-
-    // --- Global Actions bound to window ---
-
-    window.createRoom = function () {
-        $.post('/geo-bingo/create_room', function (res) {
-            if (res && res.success && res.room_code) {
-                enterRoom(res.room_code);
-            }
-        }).fail(function (xhr) {
-            showCustomAlert(xhr.responseJSON?.error || 'Fehler beim Erstellen des Raumes.', 'FEHLER', '⚠️');
-        });
     };
 
     window.joinRoomByInput = function () {
@@ -309,14 +241,15 @@
         enterRoom(code);
     };
 
-    function enterRoom(code) {
+    async function enterRoom(code) {
+        if (currentRoomCode) return;
         currentRoomCode = code.toUpperCase();
-        sessionStorage.setItem('geobingo_room', currentRoomCode);
-
-        $.post(`/geo-bingo/${currentRoomCode}/join`, { room_code: currentRoomCode }, function (state) {
-            gameState = state;
-            initPusher(currentRoomCode);
-            startHeartbeat(currentRoomCode);
+        try {
+            const state = await mp.joinRoom(currentRoomCode);
+            if (state.error) throw new Error(state.error);
+            sessionStorage.setItem('geobingo_room', currentRoomCode);
+            receiveState(state);
+            mp.watchRoom(currentRoomCode, receiveState);
             syncCustomWordsToRoom();
 
             // If I am host, sync custom items and initialize selection if empty
@@ -332,34 +265,28 @@
                 }
             }
 
-            renderState(gameState);
-        }).fail(function (xhr) {
-            showCustomAlert(xhr.responseJSON?.error || 'Konnte Raum nicht beitreten.', 'FEHLER', '⚠️');
-        });
+        } catch (error) {
+            exitRoom();
+            showCustomAlert(error.message, 'FEHLER', '⚠️');
+        }
+    }
+
+    function exitRoom() {
+        mp.stopWatching();
+        window.closeMapModal();
+        sessionStorage.removeItem('geobingo_start_' + currentRoomCode);
+        sessionStorage.removeItem('geobingo_room');
+        currentRoomCode = null;
+        gameState = null;
+        clearInterval(timerInterval);
+        showScreen('browser');
+        loadRoomList();
     }
 
     window.leaveGame = function () {
-        window.closeMapModal();
         if (!currentRoomCode) return;
-        const oldCode = currentRoomCode;
-        $.post(`/geo-bingo/${currentRoomCode}/leave_game`, { room_code: currentRoomCode }, function () {
-            sessionStorage.removeItem('geobingo_start_' + oldCode);
-            currentRoomCode = null;
-            sessionStorage.removeItem('geobingo_room');
-            if (heartbeatInterval) clearInterval(heartbeatInterval);
-            if (timerInterval) clearInterval(timerInterval);
-            showScreen('browser');
-            loadRoomList();
-        }).fail(function () {
-            // Fallback ensures player exits screen even on network lag
-            sessionStorage.removeItem('geobingo_start_' + oldCode);
-            currentRoomCode = null;
-            sessionStorage.removeItem('geobingo_room');
-            if (heartbeatInterval) clearInterval(heartbeatInterval);
-            if (timerInterval) clearInterval(timerInterval);
-            showScreen('browser');
-            loadRoomList();
-        });
+        mp.leaveRoom(currentRoomCode).catch(() => showGeoToast('Verbindung unterbrochen.'));
+        exitRoom();
     };
 
     window.confirmLeaveGame = function () {
@@ -379,28 +306,10 @@
     window.updateSetting = function (key, val) {
         if (!currentRoomCode) return;
 
-        // Optimistic immediate visual feedback
-        if (gameState) {
-            if (!gameState.settings) gameState.settings = {};
-            gameState.settings[key] = val;
-            renderLobbySettings(gameState.settings, key);
-        }
-
-        const payload = { room_code: currentRoomCode };
-        payload[key] = val;
-
-        $.ajax({
-            url: `/geo-bingo/${currentRoomCode}/update_settings`,
-            type: 'POST',
-            contentType: 'application/json',
-            data: JSON.stringify(payload),
-            success: function (res) {
-                if (res && res.settings && gameState) {
-                    gameState.settings = res.settings;
-                    renderLobbySettings(gameState.settings, key);
-                }
-            }
-        });
+        const code = currentRoomCode;
+        settingsQueue = settingsQueue.then(() => {
+            if (code === currentRoomCode) return sendAction('update_settings', { [key]: val });
+        }).catch(error => showGeoToast(error.message));
     };
 
     // --- User Custom Items & Account Storage ---
@@ -415,24 +324,9 @@
     const collapsedPoolSections = new Set();
 
     function syncCustomWordsToRoom() {
-        if (!currentRoomCode) return;
-        $.ajax({
-            url: `/geo-bingo/${currentRoomCode}/sync_custom_words`,
-            type: 'POST',
-            contentType: 'application/json',
-            data: JSON.stringify({
-                room_code: currentRoomCode,
-                custom_items: userCustomItems
-            }),
-            success: function (res) {
-                if (res && res.player_custom_items && gameState) {
-                    gameState.player_custom_items = res.player_custom_items;
-                    if (gameState.status === 'lobby') {
-                        renderLobbyWordPool(gameState.settings || {});
-                    }
-                }
-            }
-        });
+        if (gameState?.status !== 'lobby' || !gameState.players.includes(currentUser)) return;
+        sendAction('sync_custom_words', { custom_items: userCustomItems })
+            .catch(error => showGeoToast(error.message));
     }
 
     function loadUserCustomItems() {
@@ -791,15 +685,16 @@
             startBtn.style.opacity = '0.7';
         }
 
-        $.post(`/geo-bingo/${currentRoomCode}/start_game`, { room_code: currentRoomCode }, function () {
-            // Screen transition handled via Pusher state-update
-        }).fail(function (xhr) {
+        const code = currentRoomCode;
+        settingsQueue.then(() => {
+            if (currentRoomCode === code) return sendAction('start_game');
+        }).catch(error => {
             if (startBtn) {
                 startBtn.disabled = false;
                 startBtn.textContent = 'SPIEL STARTEN';
                 startBtn.style.opacity = '1';
             }
-            showCustomAlert(xhr.responseJSON?.error || 'Start fehlgeschlagen.', 'FEHLER', '⚠️');
+            showCustomAlert(error.message || 'Start fehlgeschlagen.', 'FEHLER', '⚠️');
         });
     };
 
@@ -812,7 +707,6 @@
             sessionStorage.removeItem('geobingo_start_' + currentRoomCode);
         }
 
-        localMyProofs = {};
         closeMapModal();
 
         // Reset Screen Exploration DOM
@@ -853,30 +747,12 @@
             });
         }
 
-        if (newState) {
-            gameState = newState;
-        } else if (gameState) {
-            gameState.status = 'lobby';
-            gameState.phase = 'lobby';
-            gameState.proofs = {};
-            gameState.completed_count = {};
-            gameState.scores = {};
-            gameState.winner = null;
-            gameState.active_review = null;
-        }
-
+        gameState = newState;
         renderState(gameState);
     }
 
     window.resetGame = function () {
-        if (!currentRoomCode) return;
-        $.post(`/geo-bingo/${currentRoomCode}/reset_game`, { room_code: currentRoomCode }, function (res) {
-            if (res && res.state) {
-                handleGameReset(res.state);
-            }
-        }).fail(function (xhr) {
-            alert(xhr.responseJSON?.error || 'Fehler beim Zurücksetzen.');
-        });
+        sendAction('reset_game').catch(error => showGeoToast(error.message));
     };
 
     window.loadRoomList = function () {
@@ -897,7 +773,7 @@
                 row.innerHTML = `
                     <div>
                         <div style="font-weight:900; color:var(--geo-sand); letter-spacing:1px;">#${r.room_code}</div>
-                        <div style="font-size:0.75rem; color:#aaa;">Host: ${r.host_username || 'Unbekannt'} • ${r.player_count}/2 Spieler</div>
+                        <div style="font-size:0.75rem; color:#aaa;">Host: ${escapeHtml(r.host_username || 'Unbekannt')} • ${r.player_count}/${window.GAME_CONFIG?.max_players || 4} Spieler</div>
                     </div>
                     <button class="geo-btn geo-btn-primary" style="min-height:36px; padding:6px 14px; font-size:0.8rem; width:auto;" onclick="joinRoomDirect('${r.room_code}')">
                         BEITRETEN
@@ -912,7 +788,7 @@
      * Exploration: Capture Proof
      */
     window.captureItemProof = function (itemIdx) {
-        if (!currentRoomCode || !gameState) return;
+        if (gameState?.status !== 'playing' || !gameState.players.includes(currentUser)) return;
 
         let proof = {};
         if (streetViewPanorama && streetViewPanorama.getPano) {
@@ -945,49 +821,13 @@
                 fov: 180 / Math.pow(2, zoom)
             };
         } else {
-            proof = {
-                pano_id: 'pending_pano',
-                lat: currentLat,
-                lng: currentLng,
-                heading: 0,
-                pitch: 0,
-                zoom: 1,
-                fov: 90
-            };
+            showGeoToast('Street View ist noch nicht bereit.');
+            return;
         }
 
-        proof.item_idx = itemIdx;
-        proof.room_code = currentRoomCode;
-
-        // Sofort im lokalen State markieren, damit der Haken stabil bleibt
-        if (!gameState.proofs) gameState.proofs = {};
-        if (!gameState.proofs[currentUser]) gameState.proofs[currentUser] = {};
-        gameState.proofs[currentUser][String(itemIdx)] = proof;
-        localMyProofs[String(itemIdx)] = proof;
-
-        // Optisches Feedback direkt setzen
-        const row = document.getElementById(`item-row-${itemIdx}`);
-        if (row) {
-            row.classList.add('is-done');
-            const tag = row.querySelector('.geo-item-status-tag');
-            if (tag) tag.textContent = '✓ FOTO GESPEICHERT';
-        }
-
-        $.post(`/geo-bingo/${currentRoomCode}/save_proof`, proof, function (res) {
-            if (res && res.proofs_for_me) {
-                gameState.proofs[currentUser] = res.proofs_for_me;
-                localMyProofs = Object.assign({}, res.proofs_for_me);
-            }
-            renderExploration(gameState);
-        }).fail(function (xhr) {
-            // Bei Fehler zurücksetzen
-            delete gameState.proofs[currentUser][String(itemIdx)];
-            delete localMyProofs[String(itemIdx)];
-            renderExploration(gameState);
-            showCustomAlert(xhr.responseJSON?.error || 'Fehler beim Speichern des Fotos.', 'FOTO ABGEWIESEN', '🚫');
-        });
+        sendAction('save_proof', { ...proof, item_idx: itemIdx })
+            .catch(error => showCustomAlert(error.message, 'FOTO ABGEWIESEN', '🚫'));
     };
-
 
     /**
      * Judgement: Cast Vote
@@ -995,29 +835,11 @@
     window.castVote = function (approved) {
         if (!currentRoomCode || !gameState || !gameState.active_review) return;
 
-        // Instant optimistic button highlight
-        const btnYes = document.getElementById('btn-judge-yes');
-        const btnNo = document.getElementById('btn-judge-no');
-        if (approved && btnYes) {
-            btnYes.style.opacity = '1';
-            btnYes.style.transform = 'scale(1.05)';
-            if (btnNo) { btnNo.style.opacity = '0.4'; btnNo.style.transform = 'scale(1)'; }
-        } else if (!approved && btnNo) {
-            btnNo.style.opacity = '1';
-            btnNo.style.transform = 'scale(1.05)';
-            if (btnYes) { btnYes.style.opacity = '0.4'; btnYes.style.transform = 'scale(1)'; }
-        }
-
         const rev = gameState.active_review;
-        $.post(`/geo-bingo/${currentRoomCode}/submit_judgement`, {
-            room_code: currentRoomCode,
-            target_player: rev.target_player,
-            item_idx: rev.item_index,
-            approved: approved
-        }).fail(function (xhr) {
-            if (btnYes) { btnYes.style.opacity = '1'; btnYes.style.transform = 'none'; }
-            if (btnNo) { btnNo.style.opacity = '1'; btnNo.style.transform = 'none'; }
-            showCustomAlert(xhr.responseJSON?.error || 'Abstimmung fehlgeschlagen.', 'FEHLER', '⚠️');
+        sendAction('submit_judgement', {
+            target_player: rev.target_player, item_idx: rev.item_index, approved
+        }).catch(error => {
+            showCustomAlert(error.message || 'Abstimmung fehlgeschlagen.', 'FEHLER', '⚠️');
         });
     };
 
@@ -1031,11 +853,9 @@
         if (!text) return;
 
         input.value = '';
-        $.post(`/geo-bingo/${currentRoomCode}/send_chat`, {
-            room_code: currentRoomCode,
-            message: text
-        }).fail(function (xhr) {
-            showCustomAlert(xhr.responseJSON?.error || 'Fehler beim Senden der Nachricht.', 'FEHLER', '⚠️');
+        sendAction('send_chat', { message: text }).catch(error => {
+            if (!input.value) input.value = text;
+            showCustomAlert(error.message, 'FEHLER', '⚠️');
         });
     };
 
@@ -1087,6 +907,11 @@
      */
     function renderState(state) {
         if (!state) return;
+        const spectator = !state.players.includes(currentUser);
+        for (const id of ['btn-judge-yes', 'btn-judge-no', 'btn-results-rematch', 'input-judge-chat']) {
+            const control = document.getElementById(id);
+            if (control) control.disabled = spectator;
+        }
 
         // Display Active Room Codes
         document.querySelectorAll('.active-room-code').forEach(el => el.textContent = state.room_code || '----');
@@ -1122,7 +947,7 @@
                 const isHost = (p === state.host);
                 const badge = document.createElement('div');
                 badge.className = `geo-player-badge ${isHost ? 'is-host' : ''}`;
-                badge.innerHTML = `<span>${isHost ? '⭐' : '👤'}</span> <span>${p}</span>`;
+                badge.innerHTML = `<span>${isHost ? '⭐' : '👤'}</span> <span>${escapeHtml(p)}</span>`;
                 grid.appendChild(badge);
             });
         }
@@ -1230,7 +1055,7 @@
             if (isHost) {
                 chip.onclick = () => window.toggleWordSelection(item);
             }
-            chip.innerHTML = `<span>${item}</span>`;
+            chip.innerHTML = `<span>${escapeHtml(item)}</span>`;
 
             if (isMyCustom) {
                 const delBtn = document.createElement('span');
@@ -1255,7 +1080,7 @@
             header.innerHTML = `
                 <div style="display: flex; align-items: center;">
                     <span class="geo-pool-section-toggle-icon">${isCollapsed ? '▶' : '▼'}</span>
-                    <span>${title}</span>
+                    <span>${escapeHtml(title)}</span>
                 </div>
                 <div style="display: flex; align-items: center; gap: 8px;">
                     <span class="geo-pool-section-count">${countText}</span>
@@ -1372,14 +1197,14 @@
                 const row = document.createElement('div');
                 row.id = `item-row-${idx}`;
                 row.className = `geo-item-row ${isDone ? 'is-done' : ''}`;
-                row.onclick = () => captureItemProof(idx);
+                if (state.players.includes(currentUser)) row.onclick = () => captureItemProof(idx);
                 row.innerHTML = `
                     <div class="geo-item-text">
                         <span>${isDone ? '✅' : '📷'}</span>
-                        <span>${item}</span>
+                        <span>${escapeHtml(item)}</span>
                     </div>
                     <div class="geo-item-status-tag">
-                        ${isDone ? '✓ GESPEICHERT' : 'TIPPE ZUM FOTO'}
+                        ${isDone ? '✓ GESPEICHERT' : state.players.includes(currentUser) ? 'TIPPE ZUM FOTO' : 'ZUSCHAUER'}
                     </div>
                 `;
                 checklist.appendChild(row);
@@ -1425,31 +1250,30 @@
             }
         }
 
+        clearInterval(timerInterval);
         if (!endTime) {
             if (el) el.textContent = '∞';
             return;
         }
 
         function tick() {
-            const now = Date.now() / 1000;
-            const diff = Math.max(0, Math.floor(endTime - now));
+            const now = Date.now() / 1000 + serverOffset;
+            const diff = Math.max(0, Math.ceil(endTime - now));
             const m = Math.floor(diff / 60);
             const s = diff % 60;
             const str = `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
             const displayEl = document.getElementById('exp-timer-display');
             if (displayEl) displayEl.textContent = str;
 
-            if (diff <= 0) {
-                if (timerInterval) clearInterval(timerInterval);
-                if (currentRoomCode) {
-                    $.post('/geo-bingo/' + currentRoomCode + '/check_timer');
-                }
+            if (diff <= 0 && gameState?.players.includes(currentUser)) {
+                clearInterval(timerInterval);
+                // Heartbeats also check the deadline if this request is lost.
+                sendAction('check_timer').catch(() => {});
             }
         }
 
-        tick();
-        if (timerInterval) clearInterval(timerInterval);
         timerInterval = setInterval(tick, 1000);
+        tick();
     }
 
     window.zoomJudge = function (delta) {
@@ -1478,6 +1302,7 @@
         } else {
             if (noProofOverlay) noProofOverlay.style.display = 'none';
 
+            if (!streetViewPanorama) ensureStreetViewInitialized(rev.proof.pano_id);
             if (streetViewPanorama) {
                 // Camera lock: Drag is blocked via transparent overlay, panControl disabled, zoom only
                 streetViewPanorama.setOptions({
@@ -1598,14 +1423,14 @@
                 if (hasVoted) {
                     if (pVote === true) {
                         badge.className = 'geo-voter-badge has-voted-yes';
-                        badge.innerHTML = `<span>✓</span> <span>${p}${isMe ? ' (Du)' : ''}: ZÄHLT</span>`;
+                        badge.innerHTML = `<span>✓</span> <span>${escapeHtml(p)}${isMe ? ' (Du)' : ''}: ZÄHLT</span>`;
                     } else {
                         badge.className = 'geo-voter-badge has-voted-no';
-                        badge.innerHTML = `<span>✕</span> <span>${p}${isMe ? ' (Du)' : ''}: NEIN</span>`;
+                        badge.innerHTML = `<span>✕</span> <span>${escapeHtml(p)}${isMe ? ' (Du)' : ''}: NEIN</span>`;
                     }
                 } else {
                     badge.className = 'geo-voter-badge is-waiting';
-                    badge.innerHTML = `<span>⏳</span> <span>${p}${isMe ? ' (Du)' : ''}: WARTET</span>`;
+                    badge.innerHTML = `<span>⏳</span> <span>${escapeHtml(p)}${isMe ? ' (Du)' : ''}: WARTET</span>`;
                 }
                 votersList.appendChild(badge);
             });
@@ -1626,7 +1451,7 @@
             Object.keys(state.scores).forEach(p => {
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
-                    <td>👤 ${p}</td>
+                    <td>👤 ${escapeHtml(p)}</td>
                     <td style="text-align:right; color:var(--geo-sand); font-weight:900; font-size:1.1rem;">
                         ${state.scores[p]} Punkte
                     </td>
@@ -1837,6 +1662,7 @@
                 }
                 streetViewPanorama = new google.maps.StreetViewPanorama(container, options);
                 logMapsUsage('streetview_init', { room_code: currentRoomCode });
+                if (gameState?.status === 'judging') renderJudgement(gameState);
             });
         } else if (streetViewPanorama && initialPanoOrLatLng) {
             if (typeof initialPanoOrLatLng === 'string') {
@@ -2087,7 +1913,7 @@
             row.innerHTML = `
                 <div class="geo-item-text" style="font-size:0.85rem;">
                     <span>${isDone ? '✅' : '🔍'}</span>
-                    <span>${item}</span>
+                    <span>${escapeHtml(item)}</span>
                 </div>
                 <div class="geo-item-status-tag" style="font-size:0.7rem; padding:2px 6px;">
                     ${isDone ? '✓ GESPEICHERT' : 'OFFEN'}
@@ -2146,7 +1972,9 @@
         if (mapModal && mapModal.classList.contains('active')) {
             initPickerMap();
         }
-        if (isStartLocationChosen()) {
+        if (gameState?.status === 'judging') {
+            renderJudgement(gameState);
+        } else if (isStartLocationChosen()) {
             ensureStreetViewInitialized();
         }
     };

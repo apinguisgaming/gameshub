@@ -122,7 +122,8 @@ storage and excludes local service credentials.
 uv run --no-project --with-requirements requirements.txt --with pytest python run_tests.py -q -rx
 ```
 
-With the dependencies and pytest already installed, use `python run_tests.py -q -rx`.
+For a local development setup, run `python -m pip install -r requirements-dev.txt`
+and then `python run_tests.py -q -rx`. The JavaScript tests use Node's built-in test runner.
 Append `tests/test_multiplayer.py` to run only the multiplayer contracts.
 See [the roadmap](ROADMAP.md) for verified milestones and remaining checks.
 
@@ -176,8 +177,9 @@ simulated Pusher, lobby and network tests with `node --test tests/room_sync.test
 
 Use Song Guesser as the first example. Its routes supply a state factory,
 public view and result records to `RoundBlueprint` in `engine/rounds.py`.
-The engine expects players, spectators, host, scores, status and a round
-with its own status. Give each new round a unique ID and send it as
+The engine expects players, spectators, host, scores and status. Store a
+unique ID in `round.id` for games with nested phases or use a top-level
+`round_id` for a single timed match like Geo Bingo. Send that ID as
 `round_id` with actions so delayed requests cannot affect the next round.
 
 Register game rules with `@blueprint.action(...)`. A handler takes state,
@@ -185,7 +187,14 @@ username and request data. Mutate the state and return a dictionary, or
 return a Flask error response. Keep handlers free of external writes because
 the engine can rerun them after a concurrent submission. It commits results
 with the room and broadcasts the public view after a successful save.
-Use this design only when everyone can receive the same public view.
+
+For private data, pass a `player_view(state, username)` function to
+`RoundBlueprint` and enable `playerView: true` in the browser SDK.
+Pusher then carries only version notifications. Each member retrieves their
+own view over authenticated HTTP. Geo Bingo uses this for exploration
+photos and each player's current vote. Its `deadline_due` and `expire_phase`
+hooks let heartbeats recover a missed timer, and `after_departure` updates
+the vote threshold or moves the review to the next player.
 
 Use `launch_round` for server timestamps. Song Guesser lets any player
 request `advance` after a deadline, so a connected guest can continue if
@@ -193,14 +202,15 @@ the host goes offline. With no connected players, progression waits for
 the next request. The browser uses `watchRoom` with `renderActions`,
 `onPresence` and `onHeartbeat` to reconcile the same versioned state.
 
-When deploying this migration, finish active Song Guesser matches first
-and refresh open tabs. The new client uses the shared state-update event.
+When deploying these migrations, finish active Song Guesser and Geo Bingo
+matches first and refresh open tabs. Both clients use the shared
+`state-update` event. Older Geo Bingo tabs expect full Pusher payloads.
 
 ## Running Locally
 
 1. Install dependencies:
    ```bash
-   pip install -r requirements.txt
+   python -m pip install -r requirements.txt
    ```
 
 2. Start the application:

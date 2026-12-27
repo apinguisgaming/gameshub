@@ -8,11 +8,6 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='geo_bingo/style.css') }}">
     <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
     <script src="https://js.pusher.com/7.0/pusher.min.js"></script>
-
-    {# Conditionally load real Google Maps JavaScript API if key is present #}
-    {% if google_maps_key %}
-        <script src="https://maps.googleapis.com/maps/api/js?key={{ google_maps_key }}&callback=initGoogleMapsServices&loading=async" async defer></script>
-    {% endif %}
 {% endblock %}
 
 {% block body_class %}geobingo-body{% endblock %}
@@ -421,4 +416,8 @@
         window.GEO_AVAILABLE_COUNTRIES = {{ (available_countries or []) | tojson }};
     </script>
     <script src="{{ url_for('static', filename='geo_bingo/game.js') }}"></script>
+    {# Conditionally load real Google Maps JavaScript API if key is present #}
+    {% if google_maps_key %}
+        <script src="https://maps.googleapis.com/maps/api/js?key={{ google_maps_key }}&callback=initGoogleMapsServices&loading=async" async defer></script>
+    {% endif %}
 {% endblock %}

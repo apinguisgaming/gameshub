@@ -1,7 +1,7 @@
 """Geo Bingo game engine logic and state machine."""
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from engine.heartbeat import process_heartbeat
+from uuid import uuid4
 from .items import generate_items
 
 
@@ -58,6 +58,7 @@ def setup_new_game(state: Dict[str, Any]) -> Dict[str, Any]:
     selected_items = settings.get('selected_items', [])
 
     items = generate_items(count=count, selected_items=selected_items, preset=preset, custom_items=custom_items)
+    state['round_id'] = uuid4().hex
     state['items'] = items
     state['status'] = 'playing'
     state['phase'] = 'exploration'
@@ -145,24 +146,24 @@ def record_proof(
             if not state.get('rush_countdown'):
                 state['rush_countdown'] = True
                 state['rush_player'] = player
-                state['exploration_end_time'] = time.time() + 10.0
+                rush_end = time.time() + 10.0
+                state['exploration_end_time'] = min(state.get('exploration_end_time') or rush_end, rush_end)
                 add_log(state, f"⚡ {player} hat alle {len(items)} Items gefunden! Noch 10 Sekunden für alle anderen!")
 
     return True, None
 
 
-def check_timer_expiration(state: Dict[str, Any]) -> bool:
-    """Checks if the exploration time has expired and triggers judgement if so."""
-    if state.get('status') == 'playing' and state.get('phase') == 'exploration':
-        end_time = state.get('exploration_end_time')
-        if end_time and time.time() >= end_time:
-            if state.get('rush_countdown'):
-                add_log(state, "10-Sekunden-Countdown abgelaufen! Übergang zur Bewertung.")
-            else:
-                add_log(state, "Zeit abgelaufen! Übergang zur Bewertung.")
-            transition_to_judgement(state)
-            return True
-    return False
+def deadline_due(state):
+    end = state.get('exploration_end_time')
+    return state['status'] == 'playing' and end is not None and time.time() >= end
+
+
+def check_timer_expiration(state):
+    if not deadline_due(state):
+        return False
+    add_log(state, "Zeit abgelaufen! Übergang zur Bewertung.")
+    transition_to_judgement(state)
+    return True
 
 
 def transition_to_judgement(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -207,6 +208,12 @@ def submit_judgement(
     review_key = f"{target_player}_{item_idx}"
     voter_judgements[review_key] = bool(approved)
 
+    resolve_votes(state, review_key)
+    return True, None
+
+
+def resolve_votes(state, review_key):
+    players = state['players']
     # Check if consensus or strict majority (> total_players / 2) has been reached
     judgements = state.get('judgements', {})
     total_players = len(players)
@@ -215,20 +222,33 @@ def submit_judgement(
     no_votes = sum(1 for p in players if judgements.get(p, {}).get(review_key) is False)
     threshold = total_players / 2
 
-    # In 1v1 (2 players): threshold is 1.0 -> requires 2 (both agree on Yes or both agree on No).
-    # In 1v1v1 (3 players): threshold is 1.5 -> requires >= 2.
-    # In solo (1 player): threshold is 0.5 -> requires 1.
     if yes_votes > threshold:
         state.setdefault('approved_results', {})[review_key] = True
         advance_judgement_step(state)
     elif no_votes > threshold:
         state.setdefault('approved_results', {})[review_key] = False
         advance_judgement_step(state)
-    else:
-        # No majority reached yet (e.g. 1 Yes vs 1 No in 1v1) -> do NOT advance!
-        pass
 
-    return True, None
+
+def after_departure(state, name, previous):
+    """Keep the original review order when a target or a voter leaves."""
+    state['player_custom_items'].pop(name, None)
+    if state['status'] != 'judging':
+        return
+    review = state['judge_phase']
+    target = review['target_player']
+    if target == name:
+        # Advance in the original order before discarding the departing target.
+        following = previous[previous.index(name) + 1:]
+        if following:
+            review['target_player'] = following[0]
+        elif state['players'] and review['item_index'] + 1 < len(state['items']):
+            review['item_index'] += 1
+            review['target_player'] = state['players'][0]
+        else:
+            conclude_game(state)
+    else:
+        resolve_votes(state, f"{target}_{review['item_index']}")
 
 
 def advance_judgement_step(state: Dict[str, Any]) -> None:
@@ -305,7 +325,6 @@ def conclude_game(state: Dict[str, Any]) -> None:
 
 def get_client_safe_state(state: Dict[str, Any], for_player: Optional[str] = None) -> Dict[str, Any]:
     """Sanitizes game state for broadcast or client consumption."""
-    check_timer_expiration(state)
 
     status = state.get('status', 'lobby')
     phase = state.get('phase', 'lobby')
@@ -370,6 +389,8 @@ def get_client_safe_state(state: Dict[str, Any], for_player: Optional[str] = Non
         "spectators": state.get('spectators', []),
         "host": state.get('host'),
         "status": status,
+        "round_id": state.get("round_id"),
+        "server_time": time.time(),
         "phase": phase,
         "settings": state.get('settings', {}),
         "items": state.get('items', []),
@@ -389,49 +410,3 @@ def get_client_safe_state(state: Dict[str, Any], for_player: Optional[str] = Non
         "logs": state.get('logs', []),
         "room_code": state.get('room_code')
     }
-
-
-def validate_game_integrity(state: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensures a valid host exists and handles zombie rooms."""
-    players = state.setdefault('players', [])
-    if not players:
-        state['host'] = None
-    elif state.get('host') is None or state['host'] not in players:
-        state['host'] = players[0]
-
-    is_empty = len(players) == 0
-    if is_empty:
-        reset = get_initial_state()
-        state.update(reset)
-        state['logs'] = ["Raum zurückgesetzt."]
-
-    return state
-
-
-def handle_heartbeat(
-    state: Dict[str, Any],
-    room_code: str,
-    player_name: str,
-    force_offline: bool = False
-) -> Tuple[Dict[str, Any], List[str], List[str]]:
-    """Tracks heartbeat and handles timed out players."""
-    hb_result = process_heartbeat(
-        game_id='geo_bingo',
-        room_code=room_code,
-        username=player_name,
-        force_offline=force_offline,
-        kick_threshold=300.0,
-        offline_threshold=45.0
-    )
-
-    kicked = hb_result.kicked_players
-    for p in kicked:
-        if p in state.get('players', []):
-            state['players'].remove(p)
-        if p in state.get('spectators', []):
-            state['spectators'].remove(p)
-
-    if kicked:
-        state = validate_game_integrity(state)
-
-    return state, hb_result.offline_players, kicked

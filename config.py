@@ -93,6 +93,14 @@ class DummyPusher:
             'channel_data': json.dumps(custom_data) if custom_data else None
         }
 
+
+def pusher_publisher_available():
+    """A browser subscription alone doesn't mean the server can publish."""
+    return all((PUSHER_APP_ID, PUSHER_KEY, PUSHER_SECRET, PUSHER_CLUSTER)) and not isinstance(
+        get_pusher_client(), DummyPusher
+    )
+
+
 def get_pusher_client():
     """Initializes and returns a Pusher client or a safe fallback if unavailable."""
     global _cached_pusher

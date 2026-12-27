@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from flask import jsonify
 
+from apps.auth.decorators import get_current_user
 from engine.broadcasting import broadcast_state_update
 from engine.multiplayer import MultiplayerBlueprint
 from engine.rooms import add_spectator
@@ -12,16 +13,30 @@ from storage.base import OptimisticLockError
 
 
 class RoundBlueprint(MultiplayerBlueprint):
-    def __init__(self, *, result_records, **kwargs):
+    def __init__(self, *, result_records, player_view=None, spectate_when_full=False,
+                 after_departure=None, deadline_due=None, expire_phase=None, **kwargs):
         self.result_records = result_records
+        self.player_view = player_view
+        self.spectate_when_full = spectate_when_full
+        self.after_departure = after_departure
+        self.deadline_due = deadline_due
+        self.expire_phase = expire_phase
         super().__init__(on_join=self._join, on_heartbeat=self._heartbeat, **kwargs)
 
     def _view(self, state, version):
+        if self.player_view:
+            return {**self.player_view(state, get_current_user()['username']), '_room_version': version}
         return {**self.sanitize_state_func(state), '_room_version': version}
 
     def public_snapshot(self, room_code):
         snapshot = get_storage().load_versioned_lobby(self.game_id, room_code)
-        return self._view(*snapshot) if snapshot else None
+        if not snapshot:
+            return None
+        if self.player_view:
+            state, _ = snapshot
+            if get_current_user()['username'] not in state['players'] + state['spectators']:
+                return None
+        return self._view(*snapshot)
 
     def _change(self, code, operation, *, return_view=False, membership=False):
         """Retry pure mutations against fresh state, never across round boundaries."""
@@ -31,7 +46,8 @@ class RoundBlueprint(MultiplayerBlueprint):
             if not snapshot:
                 return jsonify(error="Raum nicht gefunden"), 404
             state, version = snapshot
-            phase = (state['status'], state['round'].get('id'), state['round']['status'])
+            current = state.get('round', {})
+            phase = (state['status'], current.get('id', state.get('round_id')), current.get('status'))
             if not attempt:
                 original = phase
             elif not membership and original != phase:
@@ -50,7 +66,8 @@ class RoundBlueprint(MultiplayerBlueprint):
                         stats = self.result_records(state)
                         state['stats_recorded'] = True
                     host = db.get_user_by_username(state['host']) if state['host'] != before['host'] else None
-                    public = self._view(state, version + 1)
+                    # A shared channel must never carry a player's personalized snapshot.
+                    public = {'_room_version': version + 1} if self.player_view else self._view(state, version + 1)
                     db.save_lobby(self.game_id, code, state, player_count=len(state['players']),
                                   host_user_id=host['id'] if host else None, status=state['status'],
                                   expected_version=version, stats=stats)
@@ -74,7 +91,8 @@ class RoundBlueprint(MultiplayerBlueprint):
         def apply(state):
             if name not in state['players']:
                 return jsonify(error="Nur Spieler dürfen Aktionen ausführen"), 403
-            if data.get('round_id') and data['round_id'] != state['round'].get('id'):
+            round_id = state.get('round', {}).get('id', state.get('round_id'))
+            if data.get('round_id') and data['round_id'] != round_id:
                 return jsonify(error="Runde abgelaufen"), 409
             return handler(state, name, data)
 
@@ -85,9 +103,10 @@ class RoundBlueprint(MultiplayerBlueprint):
 
         def join(state):
             if name not in state['players'] and name not in state['spectators']:
-                if state['status'] != 'lobby':
+                full = len(state['players']) >= self.max_players
+                if state['status'] != 'lobby' or (full and self.spectate_when_full):
                     add_spectator(state, name)
-                elif len(state['players']) >= self.max_players:
+                elif full:
                     return jsonify(error="Dieser Raum ist bereits voll."), 400
                 else:
                     state['players'].append(name)
@@ -101,13 +120,15 @@ class RoundBlueprint(MultiplayerBlueprint):
             get_storage().upsert_heartbeat(self.game_id, room_code, name, time.time())
         return response
 
-    @staticmethod
-    def _remove(state, name):
+    def _remove(self, state, name):
+        previous = state['players']
         for key in ('players', 'spectators'):
             state[key] = [p for p in state[key] if p != name]
         state['scores'].pop(name, None)
         if state['host'] == name:
             state['host'] = next(iter(state['players'] or state['spectators']), None)
+        if self.after_departure and name in previous:
+            self.after_departure(state, name, previous)
         return {'success': True}
 
     def _leave(self, code, username):
@@ -127,11 +148,15 @@ class RoundBlueprint(MultiplayerBlueprint):
         beats = db.get_room_heartbeats(self.game_id, room_code)
         members = set(snapshot[0]['players'] + snapshot[0]['spectators'])
         offline = [p for p, ts in beats.items() if p in members and now - ts > 45]
-        if any(now - beats[p] > 300 for p in offline):
+        evict = any(now - beats[p] > 300 for p in offline)
+        if evict or (self.deadline_due and self.deadline_due(snapshot[0])):
             def expire(state):
-                for player, ts in db.get_room_heartbeats(self.game_id, room_code).items():
-                    if now - ts > 300:
-                        self._remove(state, player)
+                if evict:
+                    for player, ts in db.get_room_heartbeats(self.game_id, room_code).items():
+                        if now - ts > 300:
+                            self._remove(state, player)
+                if self.deadline_due and self.deadline_due(state):
+                    self.expire_phase(state)
                 return {}
             self._change(room_code, expire, membership=True)
             snapshot = db.load_versioned_lobby(self.game_id, room_code)

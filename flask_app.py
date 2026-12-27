@@ -2,7 +2,8 @@
 import logging
 import os
 from flask import Flask, render_template, session, request, jsonify, send_from_directory
-from config import SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER, GOOGLE_MAPS_API_KEY, get_pusher_client
+from config import (SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER, GOOGLE_MAPS_API_KEY,
+                    get_pusher_client, pusher_publisher_available)
 from storage import get_storage
 from apps.auth.routes import auth_bp
 from apps.auth.decorators import login_required
@@ -120,6 +121,8 @@ def inject_global_context():
         'current_user': get_current_user(),
         'auth_token': get_current_token(),
         'pusher_key': PUSHER_KEY,
+        'pusher_available': bool(active_manifest and active_manifest.game_type == 'multiplayer'
+                                 and pusher_publisher_available()),
         'pusher_cluster': PUSHER_CLUSTER,
         'google_maps_key': GOOGLE_MAPS_API_KEY,
         'registered_games': [g for g in get_all_games() if g.show_on_portal],

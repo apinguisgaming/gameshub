@@ -164,7 +164,7 @@
                 // Keep the low-level subscription API available to custom games.
                 subscribe: function (roomCode, onStateUpdate, onExtraEvent) {
                     const config = window.GAMEHUB_CONFIG;
-                    if (!window.Pusher || !config?.pusherKey) return null;
+                    if (!window.Pusher || !config?.pusherKey || config.pusherAvailable === false) return null;
                     if (!window.pusherClient) {
                         const authHeaders = () => {
                             const token = GameHub.auth.getToken();
@@ -189,6 +189,10 @@
                         if (!payload || channel !== activePusherChannel) return;
                         const version = payload._delta ? payload.changes?._room_version : payload._room_version;
                         if (version <= currentState?._room_version) return;
+                        if (options.playerView && watcher) {
+                            watcher.refresh();
+                            return;
+                        }
                         if (payload._delta && watcher && (!currentState ||
                             payload._base_version !== currentState._room_version)) {
                             watcher.refresh();

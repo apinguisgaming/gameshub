@@ -458,3 +458,163 @@ def test_song_deadlines_recovery_and_single_result(monkeypatch):
     ok(room.host.post(room.url + "/start_game"))
     assert guest.post(room.url + "/player_ready", json=token).status_code == 409
     assert not room.state()["round"]["ready_players"]
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_geo_bingo_advertises_publisher_availability(monkeypatch, available):
+    import config
+    for key in ("PUSHER_APP_ID", "PUSHER_KEY", "PUSHER_SECRET", "PUSHER_CLUSTER"):
+        monkeypatch.setattr(config, key, "test")
+    publisher = Mock() if available else config.DummyPusher()
+    monkeypatch.setattr(config, "get_pusher_client", lambda: publisher)
+    page = client("Host").get("/geo-bingo/")
+    assert page.status_code == 200
+    assert f"pusherAvailable: {json.dumps(available)}" in page.get_data(as_text=True)
+
+
+def test_geo_bingo_nonhost_settings_forbidden():
+    room = Room("geo_bingo")
+    guest = room.join("Player1")
+    before = room.state()
+    assert before["status"] == "lobby"
+    assert guest.post(room.url + "/update_settings", json={"item_count": 10, "time_limit": 300}).status_code == 403
+    assert room.state() == before
+
+
+def test_geo_bingo_spectator_actions_forbidden():
+    room = Room("geo_bingo")
+    room.start()
+    viewer = room.join("Viewer")
+    before = room.state()
+    assert before["status"] == "playing"
+    assert before["phase"] == "exploration"
+    assert viewer.post(
+        room.url + "/save_proof",
+        json={"item_idx": 0, "pano_id": "viewer-pano", "lat": 0.0, "lng": 0.0},
+    ).status_code == 403
+    assert room.state() == before
+    assert viewer.post(room.url + "/reset_game").status_code == 403
+    assert room.state() == before
+    guest = client("Player1")
+    for idx in range(len(before["items"])):
+        proof = {"item_idx": idx, "pano_id": f"pano-{idx}", "lat": 0.0, "lng": 0.0}
+        ok(room.host.post(room.url + "/save_proof", json=proof))
+        ok(guest.post(room.url + "/save_proof", json=proof))
+    judging = room.state()
+    assert judging["status"] == "judging"
+    target = judging["judge_phase"]["target_player"]
+    item_idx = judging["judge_phase"]["item_index"]
+    assert viewer.post(
+        room.url + "/submit_judgement",
+        json={"target_player": target, "item_idx": item_idx, "approved": True},
+    ).status_code == 403
+    assert room.state() == judging
+
+
+def test_geo_bingo_simultaneous_private_proofs(monkeypatch, isolated_game):
+    room = Room("geo_bingo")
+    room.start()
+    guest = client("Player1")
+    viewer = room.join("Viewer")
+    db = storage.get_storage()
+    original = db.load_versioned_lobby
+    version = original("geo_bingo", room.code)[1]
+    loaded = Barrier(2, timeout=5)
+
+    def synchronized_read(*args):
+        snapshot = original(*args)
+        if snapshot[1] == version:
+            loaded.wait()
+        return snapshot
+
+    isolated_game.trigger.reset_mock()
+    with monkeypatch.context() as race, ThreadPoolExecutor(max_workers=2) as pool:
+        race.setattr(db, "load_versioned_lobby", synchronized_read)
+        requests = [pool.submit(browser.post, room.url + "/action", json={
+            "action": "save_proof", "item_idx": 0, "pano_id": name + "-secret",
+        }) for name, browser in [("Host", room.host), ("Player1", guest)]]
+        for name, result in zip(("Host", "Player1"), requests):
+            assert list(ok(result.result())["state"]["proofs"]) == [name]
+    assert room.state()["completed_count"] == {"Host": 1, "Player1": 1}
+    assert client("Outsider").get(room.url + "/state").status_code == 404
+    assert isolated_game.trigger.call_count == 2
+    for event in isolated_game.trigger.call_args_list:
+        payload = event.args[2]
+        assert set(payload.get("changes", payload)) == {"_room_version"}
+    for browser, names in [(room.host, ["Host"]), (guest, ["Player1"]), (viewer, [])]:
+        for view in (ok(browser.get(room.url + "/state")), ok(browser.post(room.url + "/join")),
+                     ok(browser.post(room.url + "/heartbeat"))["state"]):
+            assert list(view["proofs"]) == names
+            assert view["_room_version"] == version + 2
+
+
+@pytest.mark.parametrize("endpoint", ["save_proof", "heartbeat", "check_timer"])
+def test_geo_bingo_deadline_commits_once(monkeypatch, isolated_game, endpoint):
+    from games.multiplayer.geo_bingo import logic
+    room = Room("geo_bingo")
+    room.start()
+    guest = client("Player1")
+    before = room.state()
+    monkeypatch.setattr(logic, "time", Mock(time=lambda: before["exploration_end_time"]))
+    isolated_game.trigger.reset_mock()
+    ok(guest.post(room.url + "/" + endpoint, json={"item_idx": 0, "pano_id": "late"}))
+    assert room.state()["status"] == "judging"
+    assert not room.state()["proofs"]["Player1"]
+    ok(room.host.post(room.url + "/check_timer"))
+    assert isolated_game.trigger.call_count == 1
+    ok(room.host.post(room.url + "/reset_game"))
+    ok(room.host.post(room.url + "/start_game"))
+    assert guest.post(room.url + "/save_proof", json={
+        "round_id": before["round_id"], "item_idx": 0, "pano_id": "old"
+    }).status_code == 409
+    assert not room.state()["proofs"]["Player1"]
+
+
+def test_geo_bingo_disagreement_chat_results_and_rematch(monkeypatch):
+    from games.multiplayer.geo_bingo import logic
+    room = Room("geo_bingo")
+    guest = room.join("Guest")
+    ok(room.host.post(room.url + "/update_settings", json={"item_count": 3}))
+    ok(room.host.post(room.url + "/start_game"))
+    for bad in ["NaN", "xyz", 91]:
+        assert guest.post(room.url + "/save_proof", json={
+            "item_idx": 0, "pano_id": "bad", "lat": bad
+        }).status_code == 400
+    ok(guest.post(room.url + "/save_proof", json={"item_idx": 0, "pano_id": "good"}))
+    end = room.state()["exploration_end_time"]
+    monkeypatch.setattr(logic, "time", Mock(time=lambda: end))
+    ok(room.host.post(room.url + "/check_timer"))
+    for idx in range(3):
+        for target in ["Host", "Guest"]:
+            vote = {"target_player": target, "item_idx": idx, "approved": True}
+            ok(room.host.post(room.url + "/submit_judgement", json=vote))
+            if idx == 0 and target == "Host":
+                view = ok(guest.post(room.url + "/submit_judgement", json={**vote, "approved": False}))["state"]
+                assert view["active_review"]["is_disagreement"]
+                assert view["active_review"]["my_vote"] is False
+                ok(guest.post(room.url + "/send_chat", json={"message": "test"}))
+                assert len(room.state()["chat_messages"]) == 1
+            ok(guest.post(room.url + "/submit_judgement", json=vote))
+    assert room.state()["winner"] == "Guest"
+    assert room.state()["scores"] == {"Guest": 1, "Host": 0}
+    assert guest.post(room.url + "/submit_judgement", json=vote).status_code == 400
+    db = storage.get_storage()
+    assert db.get_stats(db.get_user_by_username("Guest")["id"], "geo_bingo")["games_played"] == 1
+    state = ok(guest.post(room.url + "/reset_game"))["state"]
+    assert state["status"] == "lobby" and not state["chat_messages"] and not state["proofs"]
+    assert state["settings"]["item_count"] == 3
+
+
+def test_geo_bingo_judging_departures(monkeypatch):
+    from games.multiplayer.geo_bingo import logic
+    room = Room("geo_bingo")
+    room.start()
+    guest = client("Player1")
+    end = room.state()["exploration_end_time"]
+    monkeypatch.setattr(logic, "time", Mock(time=lambda: end))
+    ok(guest.post(room.url + "/check_timer"))
+    ok(room.host.post(room.url + "/leave"))
+    state = room.state()
+    assert state["host"] == "Player1"
+    assert state["judge_phase"]["target_player"] == "Player1"
+    assert state["judge_phase"]["item_index"] == 0
