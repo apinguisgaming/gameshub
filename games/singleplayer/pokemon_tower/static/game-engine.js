@@ -1018,12 +1018,18 @@ class GameEngine {
     constructor() {
         this.canvas = document.getElementById('game-canvas'); 
         const prefix = "/static/pokemon_tower/";
-        if (GameData.config.mapImage && !GameData.config.mapImage.startsWith(prefix)) GameData.config.mapImage = prefix + GameData.config.mapImage;
-        if (GameData.config.terrainMaskImage && !GameData.config.terrainMaskImage.startsWith(prefix)) GameData.config.terrainMaskImage = prefix + GameData.config.terrainMaskImage;
+        const assetUrl = (p) => (window.GameHub && window.GameHub.asset) ? window.GameHub.asset(p) : p;
+        const resolveAsset = (p) => {
+            if (!p) return p;
+            if (p.startsWith('http://') || p.startsWith('https://')) return p;
+            return assetUrl(p.startsWith(prefix) ? p : prefix + p);
+        };
+        if (GameData.config.mapImage) GameData.config.mapImage = resolveAsset(GameData.config.mapImage);
+        if (GameData.config.terrainMaskImage) GameData.config.terrainMaskImage = resolveAsset(GameData.config.terrainMaskImage);
         [GameData.towers, GameData.enemies].forEach(collection => {
             Object.values(collection).forEach(obj => {
-                if (obj.iconPath && !obj.iconPath.startsWith(prefix)) obj.iconPath = prefix + obj.iconPath;
-                if (obj.walkingSprite && !obj.walkingSprite.startsWith(prefix)) obj.walkingSprite = prefix + obj.walkingSprite;
+                if (obj.iconPath) obj.iconPath = resolveAsset(obj.iconPath);
+                if (obj.walkingSprite) obj.walkingSprite = resolveAsset(obj.walkingSprite);
             });
         });
         

@@ -17,6 +17,7 @@
         };
 
         var cfg = window.GAMEHUB_CONFIG || {};
+        function assetUrl(p) { return (window.GameHub && window.GameHub.asset) ? window.GameHub.asset(p) : p; }
         const mp = GameHub.multiplayer('secret_hitler', {
             playerView: true,
             renderActions: true,
@@ -575,7 +576,7 @@
                 // 2. Avatar Image
                 let avatarDiv = row.find('.lobby-avatar');
                 // --- CHANGE: Look in the style folder ---
-                avatarDiv.css('background-image', `url('/static/img/${cardStyle}/${avatar}.png')`);
+                avatarDiv.css('background-image', `url('${assetUrl(`/static/img/${cardStyle}/${avatar}.png`)}')`);
 
                 // 3. Edit Button (Only for me)
                 if (isMe && avatarDiv.find('.edit-avatar-btn').length === 0) {
@@ -778,7 +779,7 @@
 
                 // 3. Apply Styling
                 $('.role-back').css({
-                    'background-image': `url('/static/img/${img}')`,
+                    'background-image': `url('${assetUrl(`/static/img/${img}`)}')`,
                     'border-color': color // Colored border matches role
                 });
 
@@ -825,7 +826,7 @@
                 let styleClass = (data.card_styles && data.card_styles[p]) ? data.card_styles[p] : 'style_standard';
 
                 // --- CHANGE: Look in the style folder ---
-                let bgUrl = `/static/img/${styleClass}/${avatarKey}.png`;
+                let bgUrl = assetUrl(`/static/img/${styleClass}/${avatarKey}.png`);
 
                 // 2. CREATE CARD (If doesn't exist)
                 if (card.length === 0) {
@@ -948,7 +949,7 @@
                 // Check based on CURRENT style initially
                 let isTaken = checkTaken(id, myStyle);
 
-                let imgUrl = `/static/img/${myStyle}/${id}.png`;
+                let imgUrl = assetUrl(`/static/img/${myStyle}/${id}.png`);
 
                 let el = $(`<div class="avatar-option ${isTaken ? 'taken' : ''} ${isSelected ? 'selected' : ''}"
                       data-avatar-id="${id}"
@@ -1014,7 +1015,7 @@
                                 let avId = $(this).attr('data-avatar-id');
 
                                 // New Image URL
-                                let newUrl = `/static/img/${s.id}/${avId}.png`;
+                                let newUrl = assetUrl(`/static/img/${s.id}/${avId}.png`);
                                 $(this).css('background-image', `url('${newUrl}')`);
 
                                 // New Taken Status
@@ -1082,7 +1083,7 @@
                 let imgName = (role === 'Hitler') ? 'role_hitler.png' : (role === 'Liberal' ? 'role_liberal.png' : 'role_fascist.png');
                 let color = (role === 'Liberal') ? '#3498db' : '#c0392b';
 
-                card.css('background-image', `url('/static/img/${imgName}')`);
+                card.css('background-image', `url('${assetUrl(`/static/img/${imgName}`)}')`);
                 text.html(`${role.toUpperCase()}<br>EXECUTED`);
                 text.css('color', color);
                 card.css('box-shadow', `0 0 50px ${color}`);
@@ -1090,7 +1091,7 @@
 
             // C. FALLBACK
             else if (type === 'Hitler') {
-                card.css('background-image', "url('/static/img/role_hitler.png')");
+                card.css('background-image', `url('${assetUrl('/static/img/role_hitler.png')}')`);
                 text.html("HITLER<br>EXECUTED"); text.css('color', '#c0392b');
             }
 
@@ -1130,7 +1131,7 @@
                 if (role === 'Hitler') img = 'role_hitler.png';
 
                 let card = $(`
-            <div class="summary-card" style="background-image:url('/static/img/${img}'); border-color:${color}">
+            <div class="summary-card" style="background-image:url('${assetUrl(`/static/img/${img}`)}'); border-color:${color}">
                 <div class="summary-name">${escapedText(p)}</div>
             </div>
         `);

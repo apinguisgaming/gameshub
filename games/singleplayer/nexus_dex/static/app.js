@@ -57,7 +57,8 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
 
     // ---- Utility ----
     function padNumber(n) { return String(n).padStart(3, '0'); }
-    function getSpriteUrl(p) { return p.sprites && p.sprites.length ? `/static/sprites/pokemon/generation-9/${p.sprites[0]}.png` : `/static/sprites/pokemon/generation-9/${padNumber(p.number)}${getFormeSuffix(p.name)}.png`; }
+    function assetUrl(p) { return (window.GameHub && window.GameHub.asset) ? window.GameHub.asset(p) : p; }
+    function getSpriteUrl(p) { return assetUrl(p.sprites && p.sprites.length ? `/static/sprites/pokemon/generation-9/${p.sprites[0]}.png` : `/static/sprites/pokemon/generation-9/${padNumber(p.number)}${getFormeSuffix(p.name)}.png`); }
     function getFormeSuffix(n) { const m = { 'mega': '-m', 'mega-x': '-mx', 'mega-y': '-my', 'gmax': '-gi', 'alola': '-a', 'galar': '-g', 'hisui': '-h', 'paldea': '-p', 'therian': '-t', 'origin': '-o' }; return n.includes('-') ? (m[n.split('-').slice(1).join('-').toLowerCase()] || '') : ''; }
     function getPokemonGeneration(n) { for (const [g, i] of Object.entries(generationMeta)) if (n >= parseInt(i.start) && n <= parseInt(i.end)) return g; return '9'; }
     function isBaseForm(p) { const n = p.name; if (n.includes('-Mega') || n.includes('-Gmax') || n.includes('-Totem')) return false; if (n.includes('-Alola') || n.includes('-Galar') || n.includes('-Hisui') || n.includes('-Paldea')) return true; if (n.includes('-') && !n.includes('-♀') && !n.includes('-♂')) { const b = allPokemon.find(x => x.number === p.number && !x.name.includes('-')); if (b && b.name !== n) return false; } return true; }
@@ -185,7 +186,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
     async function ensureEncounterData() {
         if (encounterData !== null) return encounterData;
         if (encounterDataPromise) return encounterDataPromise;
-        encounterDataPromise = fetch('/static/nexus_dex/EncounterData.json')
+        encounterDataPromise = fetch(assetUrl('/static/nexus_dex/EncounterData.json'))
             .then(r => {
                 if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 return r.json();
@@ -205,11 +206,11 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         loadingIndicator.classList.add('visible');
         try {
             const [p, t, m, tr, lo] = await Promise.all([
-                fetch('/static/nexus_dex/PokemonData.json').then(r => r.json()),
-                fetch('/static/nexus_dex/TypeData.json').then(r => r.json()),
-                fetch('/static/nexus_dex/MovesData.json').then(r => r.json()),
-                fetch('/static/nexus_dex/Translations.json').then(r => r.json()),
-                fetch('/static/nexus_dex/LocationOrder.json').then(r => r.json())
+                fetch(assetUrl('/static/nexus_dex/PokemonData.json')).then(r => r.json()),
+                fetch(assetUrl('/static/nexus_dex/TypeData.json')).then(r => r.json()),
+                fetch(assetUrl('/static/nexus_dex/MovesData.json')).then(r => r.json()),
+                fetch(assetUrl('/static/nexus_dex/Translations.json')).then(r => r.json()),
+                fetch(assetUrl('/static/nexus_dex/LocationOrder.json')).then(r => r.json())
             ]);
             generationMeta = p[0].generation; allPokemon = p.slice(1).filter(x => x.name && x.number); typeData = t; translations = tr; locationOrderData = lo;
             let rm = (m.moves && m.moves.length) ? m.moves[0] : m; movesData = {};
@@ -251,7 +252,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
         const t = getEffectiveTypes(p);
         c.style.setProperty('--card-accent', TYPE_COLORS[t[0]] || TYPE_COLORS.Normal);
         c.innerHTML = `<span class="card-number">#${padNumber(p.number)}</span>
-            <div class="img-wrap"><img class="poke-img" loading="lazy" decoding="async" src="${getSpriteUrl(p)}" onerror="this.src='/static/sprites/pokemon/generation-9/${padNumber(p.number)}.png'"></div>
+            <div class="img-wrap"><img class="poke-img" loading="lazy" decoding="async" src="${getSpriteUrl(p)}" onerror="this.onerror=null;this.src='${assetUrl(`/static/sprites/pokemon/generation-9/${padNumber(p.number)}.png`)}'"></div>
             <div class="poke-name">${trPoke(p.name)}</div>
             <div class="types">${t.map(x => `<span class="type-pill ${getTypeBgClass(x)}">${trType(x)}</span>`).join('')}</div>`;
         c.addEventListener('click', () => openStage(p));
@@ -869,7 +870,7 @@ let activeGameTab = 'encounters', walkthroughCache = {}, tabScrollY = { encounte
 
         try {
             if (!walkthroughCache[prefix]) {
-                const res = await fetch(`/static/nexus_dex/walkthrough/${prefix}_walkthrough_text_only.json`);
+                const res = await fetch(assetUrl(`/static/nexus_dex/walkthrough/${prefix}_walkthrough_text_only.json`));
                 if (!res.ok) throw new Error('Not found');
                 walkthroughCache[prefix] = await res.json();
             }

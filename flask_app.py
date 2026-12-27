@@ -1,10 +1,11 @@
 """Flask application entry point for GameHub platform."""
 import logging
 import os
-from flask import (Flask, Response, render_template, session, request, jsonify,
+from flask import (Flask, Response, redirect, render_template, session, request, jsonify,
                    send_from_directory, stream_with_context)
 from werkzeug.middleware.proxy_fix import ProxyFix
-from config import (ASSET_BASE_URL, IS_CLOUD_RUN, SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER,
+import config as _config
+from config import (IS_CLOUD_RUN, SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER,
                     GOOGLE_MAPS_API_KEY, get_pusher_client, pusher_publisher_available)
 from engine.broadcasting import get_realtime_backend
 from engine.sse import get_sse_broker
@@ -56,9 +57,31 @@ def _static_max_age(filename: str):
     return 86400 if ext in _STATIC_ASSET_CACHE_EXTS else None
 
 
+_CDN_OFFLOAD_PREFIXES = ('sprites/', 'img/', 'nexus_dex/', 'pokemon_tower/')
+_CDN_OFFLOAD_EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.json')
+
+
+def _cdn_redirect_target(filename: str):
+    """Returns a CDN redirect URL for offloaded assets when ASSET_BASE_URL is configured."""
+    base = (getattr(_config, 'ASSET_BASE_URL', '') or '').rstrip('/')
+    if not base:
+        return None
+    norm = filename.lstrip('/')
+    lower = norm.lower()
+    if not norm.startswith(_CDN_OFFLOAD_PREFIXES) or not lower.endswith(_CDN_OFFLOAD_EXTS):
+        return None
+    if lower.endswith('.png'):
+        norm = norm[:-4] + '.webp'
+    return f"{base}/static/{norm}"
+
+
 @app.route('/static/<path:filename>', endpoint='static')
 def serve_static(filename: str):
     """Serves static files from root static/ or registered game packages."""
+    cdn_url = _cdn_redirect_target(filename)
+    if cdn_url:
+        return redirect(cdn_url, code=302)
+
     max_age = _static_max_age(filename)
     static_root = os.path.join(app.root_path, 'static')
     root_file = os.path.join(static_root, filename)
@@ -174,7 +197,7 @@ def inject_global_context():
         'pusher_cluster': PUSHER_CLUSTER,
         'realtime_transport': realtime_transport,
         'sse_available': realtime_transport == 'sse',
-        'asset_base_url': ASSET_BASE_URL,
+        'asset_base_url': getattr(_config, 'ASSET_BASE_URL', ''),
         'google_maps_key': GOOGLE_MAPS_API_KEY,
         'registered_games': [g for g in get_all_games() if g.show_on_portal],
         'card_template': card_template,

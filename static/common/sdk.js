@@ -534,6 +534,21 @@
         },
 
         /**
+         * Resolves a /static/... asset URL against GAMEHUB_CONFIG.assetBaseUrl when configured.
+         * Rewrites trailing .png -> .webp by default in CDN mode (override with { webp: false }).
+         */
+        asset: function (path, opts) {
+            if (!path || typeof path !== 'string') return path;
+            const base = (window.GAMEHUB_CONFIG?.assetBaseUrl || '').replace(/\/+$/, '');
+            if (!base || !path.startsWith('/static/')) return path;
+            let resolved = path;
+            if ((!opts || opts.webp !== false) && /\.png(\?|$)/i.test(resolved)) {
+                resolved = resolved.replace(/\.png(\?|$)/i, '.webp$1');
+            }
+            return `${base}${resolved}`;
+        },
+
+        /**
          * Lobby helpers.
          */
         lobby: window.GameLobby || {}

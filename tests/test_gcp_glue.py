@@ -58,7 +58,7 @@ def test_sse_events_endpoint_streams_headers_and_initial_events(signed_in_client
 def test_gamehub_config_exposes_sse_and_asset_base_url(signed_in_client, monkeypatch):
     client, token = signed_in_client
     monkeypatch.setenv("REALTIME_BACKEND", "sse")
-    monkeypatch.setattr("flask_app.ASSET_BASE_URL", "https://cdn.example.pages.dev")
+    monkeypatch.setattr("config.ASSET_BASE_URL", "https://cdn.example.pages.dev")
 
     resp = client.get(f"/connect-four/?token={token}")
     assert resp.status_code == 200
@@ -68,3 +68,22 @@ def test_gamehub_config_exposes_sse_and_asset_base_url(signed_in_client, monkeyp
     assert "sseAvailable: true" in html
     assert 'assetBaseUrl: "https://cdn.example.pages.dev"' in html
     assert "js.pusher.com/7.0/pusher.min.js" not in html
+
+
+def test_serve_static_redirects_offloaded_assets_to_cdn(signed_in_client, monkeypatch):
+    client, _ = signed_in_client
+    monkeypatch.setattr("config.ASSET_BASE_URL", "https://apinguisgaming.github.io/gameshub-assets")
+
+    # PNG -> WebP rewrite
+    r_png = client.get("/static/img/role_hitler.png")
+    assert r_png.status_code == 302
+    assert r_png.headers["Location"] == "https://apinguisgaming.github.io/gameshub-assets/static/img/role_hitler.webp"
+
+    # JSON stays .json
+    r_json = client.get("/static/nexus_dex/PokemonData.json")
+    assert r_json.status_code == 302
+    assert r_json.headers["Location"] == "https://apinguisgaming.github.io/gameshub-assets/static/nexus_dex/PokemonData.json"
+
+    # JS/CSS are NOT redirected to CDN
+    r_js = client.get("/static/nexus_dex/app.js")
+    assert r_js.status_code == 200

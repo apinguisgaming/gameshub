@@ -46,8 +46,9 @@ STORAGE_BACKEND = (os.environ.get('STORAGE_BACKEND') or ('firestore' if IS_CLOUD
 # Realtime Transport Configuration
 REALTIME_BACKEND = (os.environ.get('REALTIME_BACKEND') or ('sse' if IS_CLOUD_RUN else 'pusher')).lower()
 
-# Optional CDN Base URL for static assets (e.g. Cloudflare Pages)
-ASSET_BASE_URL = os.environ.get('ASSET_BASE_URL', '').rstrip('/')
+# Optional CDN Base URL for static assets (defaults to GitHub Pages CDN on Cloud Run)
+_default_asset_base_url = 'https://apinguisgaming.github.io/gameshub-assets' if IS_CLOUD_RUN else ''
+ASSET_BASE_URL = os.environ.get('ASSET_BASE_URL', _default_asset_base_url).rstrip('/')
 
 # Pusher Configuration — load from environment variables
 PUSHER_APP_ID = os.environ.get('PUSHER_APP_ID', '')

@@ -10,3 +10,9 @@ data/maps_requests.log
 data/imposter_state.json
 data/logs/
 data/ultrasong/
+static/sprites/
+static/img/
+games/singleplayer/nexus_dex/static/*.json
+games/singleplayer/nexus_dex/static/walkthrough/
+games/singleplayer/pokemon_tower/static/maps/
+games/singleplayer/pokemon_tower/static/pokemon/

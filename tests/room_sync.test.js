@@ -959,3 +959,25 @@ test('SSE mode closes EventSource on stopWatching and pagehide', async () => {
     assert.equal(env.window.listenerCount(), windowListenersBefore);
     assert.equal(env.document.listenerCount(), docListenersBefore);
 });
+
+test('GameHub.asset rewrites /static/ URLs and .png -> .webp only when assetBaseUrl is set', () => {
+    const localEnv = createEnv();
+    assert.equal(localEnv.GameHub.asset('/static/img/role_hitler.png'), '/static/img/role_hitler.png');
+    assert.equal(localEnv.GameHub.asset('/static/nexus_dex/PokemonData.json'), '/static/nexus_dex/PokemonData.json');
+
+    const cdnEnv = createEnv();
+    cdnEnv.window.GAMEHUB_CONFIG.assetBaseUrl = 'https://apinguisgaming.github.io/gameshub-assets/';
+    assert.equal(
+        cdnEnv.GameHub.asset('/static/img/role_hitler.png'),
+        'https://apinguisgaming.github.io/gameshub-assets/static/img/role_hitler.webp'
+    );
+    assert.equal(
+        cdnEnv.GameHub.asset('/static/img/role_hitler.png', { webp: false }),
+        'https://apinguisgaming.github.io/gameshub-assets/static/img/role_hitler.png'
+    );
+    assert.equal(
+        cdnEnv.GameHub.asset('/static/nexus_dex/PokemonData.json'),
+        'https://apinguisgaming.github.io/gameshub-assets/static/nexus_dex/PokemonData.json'
+    );
+    assert.equal(cdnEnv.GameHub.asset('https://example.com/other.png'), 'https://example.com/other.png');
+});
