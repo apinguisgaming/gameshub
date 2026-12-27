@@ -1,10 +1,13 @@
 """Flask application entry point for GameHub platform."""
 import logging
 import os
-from flask import Flask, render_template, session, request, jsonify, send_from_directory
+from flask import (Flask, Response, render_template, session, request, jsonify,
+                   send_from_directory, stream_with_context)
 from werkzeug.middleware.proxy_fix import ProxyFix
-from config import (SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER, GOOGLE_MAPS_API_KEY,
-                    get_pusher_client, pusher_publisher_available)
+from config import (ASSET_BASE_URL, IS_CLOUD_RUN, SECRET_KEY, PUSHER_KEY, PUSHER_CLUSTER,
+                    GOOGLE_MAPS_API_KEY, get_pusher_client, pusher_publisher_available)
+from engine.broadcasting import get_realtime_backend
+from engine.sse import get_sse_broker
 from storage import get_storage
 from apps.auth.routes import auth_bp
 from apps.auth.decorators import login_required
@@ -20,15 +23,23 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.secret_key = SECRET_KEY
 app.json.sort_keys = False
 
-# Run session cleanup on startup
+# Run startup hooks (defer secret key lookup & skip eager cleanup on Cloud Run)
 with app.app_context():
     try:
         storage = get_storage()
-        cleaned = storage.cleanup_expired_sessions(30)
-        if cleaned:
-            logger.info(f"Cleaned {cleaned} expired session tokens on startup")
+        if not os.environ.get('SECRET_KEY') and hasattr(storage, 'get_or_create_secret_key'):
+            app.secret_key = storage.get_or_create_secret_key()
     except Exception as e:
-        logger.warning(f"Session cleanup skipped: {e}")
+        logger.warning(f"Secret key lookup skipped: {e}")
+
+    if not IS_CLOUD_RUN:
+        try:
+            storage = get_storage()
+            cleaned = storage.cleanup_expired_sessions(30)
+            if cleaned:
+                logger.info(f"Cleaned {cleaned} expired session tokens on startup")
+        except Exception as e:
+            logger.warning(f"Session cleanup skipped: {e}")
 
 # ==========================================
 #         STATIC FILE SERVING
@@ -68,6 +79,27 @@ def serve_static(filename: str):
 # ==========================================
 app.register_blueprint(auth_bp, url_prefix='/api/auth')
 app.register_blueprint(api_bp, url_prefix='/api')
+
+# ==========================================
+#       IN-MEMORY SSE EVENT STREAM
+# ==========================================
+@app.route('/api/events/<game_id>/<room_code>')
+@login_required
+def room_events_stream(game_id: str, room_code: str):
+    """Streams real-time room events over Server-Sent Events (SSE)."""
+    from apps.auth.decorators import get_current_user
+    user = get_current_user()
+    channel = f"{game_id}-{room_code.upper().strip()}"
+    username = user['username'] if user else None
+    return Response(
+        stream_with_context(get_sse_broker().stream(channel, username=username)),
+        mimetype='text/event-stream',
+        headers={
+            'Cache-Control': 'no-cache',
+            'X-Accel-Buffering': 'no',
+        },
+    )
+
 
 # ==========================================
 #       PUSHER CHANNEL AUTHENTICATION
@@ -132,6 +164,7 @@ def inject_global_context():
     from apps.auth.decorators import get_current_user, get_current_token
     from engine.registry import get_all_games, get_game_by_path
     active_manifest = get_game_by_path(request.path)
+    realtime_transport = get_realtime_backend()
     return {
         'current_user': get_current_user(),
         'auth_token': get_current_token(),
@@ -139,6 +172,9 @@ def inject_global_context():
         'pusher_available': bool(active_manifest and active_manifest.game_type == 'multiplayer'
                                  and pusher_publisher_available()),
         'pusher_cluster': PUSHER_CLUSTER,
+        'realtime_transport': realtime_transport,
+        'sse_available': realtime_transport == 'sse',
+        'asset_base_url': ASSET_BASE_URL,
         'google_maps_key': GOOGLE_MAPS_API_KEY,
         'registered_games': [g for g in get_all_games() if g.show_on_portal],
         'card_template': card_template,

@@ -20,8 +20,12 @@ if _env_file.exists():
     except Exception:
         pass
 
+# Cloud Run runtime detection
+IS_CLOUD_RUN = bool(os.environ.get('K_SERVICE'))
+
 BUNDLED_DATA_DIR = BASE_DIR / 'data'
-DATA_DIR = Path(os.environ.get('DATA_DIR', BUNDLED_DATA_DIR))
+_default_data_dir = Path('/tmp/data') if IS_CLOUD_RUN else BUNDLED_DATA_DIR
+DATA_DIR = Path(os.environ.get('DATA_DIR', _default_data_dir))
 STATIC_DIR = BASE_DIR / 'static'
 TEMPLATES_DIR = BASE_DIR / 'templates'
 GAMES_DIR = BASE_DIR / 'games'
@@ -37,7 +41,13 @@ if not SECRET_KEY:
     SECRET_KEY = 'dev-secret-key-change-in-production'
 
 # Storage Configuration
-STORAGE_BACKEND = os.environ.get('STORAGE_BACKEND', 'sqlite')
+STORAGE_BACKEND = (os.environ.get('STORAGE_BACKEND') or ('firestore' if IS_CLOUD_RUN else 'sqlite')).lower()
+
+# Realtime Transport Configuration
+REALTIME_BACKEND = (os.environ.get('REALTIME_BACKEND') or ('sse' if IS_CLOUD_RUN else 'pusher')).lower()
+
+# Optional CDN Base URL for static assets (e.g. Cloudflare Pages)
+ASSET_BASE_URL = os.environ.get('ASSET_BASE_URL', '').rstrip('/')
 
 # Pusher Configuration — load from environment variables
 PUSHER_APP_ID = os.environ.get('PUSHER_APP_ID', '')
