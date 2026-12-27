@@ -155,8 +155,14 @@
             const prefix = options.routePrefix || `/${gameId.replace(/_/g, '-')}`;
             let activeHeartbeatInterval = null;
             let activePusherChannel = null;
+            let activeEventSource = null;
             let currentState = null;
             let watcher = null;
+
+            function isSseMode() {
+                const config = window.GAMEHUB_CONFIG;
+                return config?.realtimeTransport === 'sse' || Boolean(config?.sseAvailable);
+            }
 
             function requestOptions() {
                 // A stalled connection must not block all subsequent refreshes.
@@ -164,10 +170,37 @@
             }
 
             function unsubscribe() {
+                if (activeEventSource) {
+                    activeEventSource.close();
+                    activeEventSource = null;
+                }
                 if (!activePusherChannel) return;
                 activePusherChannel.unbind_all();
                 window.pusherClient.unsubscribe(activePusherChannel.name);
                 activePusherChannel = null;
+            }
+
+            function applyIncomingPayload(payload, onStateUpdate) {
+                if (!payload) return;
+                const version = payload._delta ? payload.changes?._room_version : payload._room_version;
+                if (version <= currentState?._room_version) return;
+                if (options.playerView && watcher) {
+                    watcher.refresh();
+                    return;
+                }
+                if (payload._delta && watcher && (!currentState ||
+                    payload._base_version !== currentState._room_version)) {
+                    watcher.refresh();
+                    return;
+                }
+                if (payload._delta) {
+                    const apply = window.GameDelta?.apply || window.applyStateDelta;
+                    currentState = apply ? apply({ ...currentState }, payload)
+                        : { ...currentState, ...payload.changes };
+                } else {
+                    currentState = payload;
+                }
+                if (onStateUpdate) onStateUpdate(currentState, payload);
             }
 
             return {
@@ -243,6 +276,51 @@
                 // Keep the low-level subscription API available to custom games.
                 subscribe: function (roomCode, onStateUpdate, onExtraEvent) {
                     const config = window.GAMEHUB_CONFIG;
+                    if (isSseMode()) {
+                        if (typeof window.EventSource !== 'function') return null;
+                        unsubscribe();
+                        const token = GameHub.auth.getToken();
+                        const url = `/api/events/${encodeURIComponent(gameId)}/${encodeURIComponent(roomCode)}` +
+                            (token ? `?token=${encodeURIComponent(token)}` : '');
+                        const es = new window.EventSource(url);
+                        activeEventSource = es;
+                        const parseEvent = event => {
+                            if (!event || !event.data) return null;
+                            try {
+                                return JSON.parse(event.data);
+                            } catch {
+                                return null;
+                            }
+                        };
+                        const events = ['state-update', 'delta-state', 'full-state'];
+                        events.forEach(event => {
+                            es.addEventListener(event, message => {
+                                if (es !== activeEventSource) return;
+                                applyIncomingPayload(parseEvent(message), onStateUpdate);
+                            });
+                        });
+                        es.addEventListener('room-closed', () => {
+                            if (es !== activeEventSource) return;
+                            es.close();
+                            activeEventSource = null;
+                            options.onRoomClosed?.();
+                        });
+                        if (onExtraEvent) {
+                            es.onmessage = message => {
+                                if (es !== activeEventSource) return;
+                                onExtraEvent('message', parseEvent(message));
+                            };
+                            if (Array.isArray(options.extraEvents)) {
+                                options.extraEvents.forEach(eventName => {
+                                    es.addEventListener(eventName, message => {
+                                        if (es !== activeEventSource) return;
+                                        onExtraEvent(eventName, parseEvent(message));
+                                    });
+                                });
+                            }
+                        }
+                        return es;
+                    }
                     if (!window.Pusher || !config?.pusherKey || config.pusherAvailable === false) return null;
                     if (!window.pusherClient) {
                         const authHeaders = () => {
@@ -266,25 +344,7 @@
                     const events = ['state-update', 'delta-state', 'full-state'];
                     const receive = payload => {
                         if (!payload || channel !== activePusherChannel) return;
-                        const version = payload._delta ? payload.changes?._room_version : payload._room_version;
-                        if (version <= currentState?._room_version) return;
-                        if (options.playerView && watcher) {
-                            watcher.refresh();
-                            return;
-                        }
-                        if (payload._delta && watcher && (!currentState ||
-                            payload._base_version !== currentState._room_version)) {
-                            watcher.refresh();
-                            return;
-                        }
-                        if (payload._delta) {
-                            const apply = window.GameDelta?.apply || window.applyStateDelta;
-                            currentState = apply ? apply({ ...currentState }, payload)
-                                : { ...currentState, ...payload.changes };
-                        } else {
-                            currentState = payload;
-                        }
-                        if (onStateUpdate) onStateUpdate(currentState, payload);
+                        applyIncomingPayload(payload, onStateUpdate);
                     };
                     events.forEach(event => channel.bind(event, receive));
                     if (onExtraEvent) {
@@ -300,7 +360,7 @@
                     this.stopWatching();
                     const api = this;
                     let timer, channel, connection, presence;
-                    let busy = false, pending = false, subscribed = false;
+                    let busy = false, pending = false, subscribed = false, presenceLive = false;
                     const session = { refresh, stop, accept };
                     watcher = session;
 
@@ -353,6 +413,7 @@
                     }
                     function stop() {
                         clearInterval(timer);
+                        presenceLive = false;
                         connection?.unbind('state_change', connectionChanged);
                         if (presence) {
                             presence.unbind_all();
@@ -366,33 +427,64 @@
                     this.startHeartbeat(roomCode, options.heartbeatInterval, options.onHeartbeat && (reply => {
                         if (watcher !== session) return;
                         accept(reply.state);
-                        options.onHeartbeat(reply, !!presence?.subscribed);
+                        options.onHeartbeat(reply, !!presence?.subscribed || presenceLive);
                     }));
                     schedule(false);
                     document.addEventListener('visibilitychange', refresh);
                     window.addEventListener('online', refresh);
                     window.addEventListener('pagehide', onPageHide);
                     try {
-                        channel = this.subscribe(roomCode, render, onExtraEvent);
-                        if (channel) {
-                            connection = window.pusherClient.connection;
-                            connection.bind('state_change', connectionChanged);
-                            channel.bind('pusher:subscription_succeeded', () => {
-                                schedule(true);
-                                refresh();
-                            });
-                            channel.bind('pusher:subscription_error', () => schedule(false));
-                            if (options.onPresence) {
-                                presence = window.pusherClient.subscribe(`presence-${gameId}-${roomCode}`);
-                                const report = () => {
-                                    const users = [];
-                                    presence.members.each(member => {
-                                        if (member.info?.username) users.push(member.info.username);
-                                    });
-                                    options.onPresence(users);
+                        if (isSseMode()) {
+                            const es = this.subscribe(roomCode, render, onExtraEvent);
+                            if (es) {
+                                const markSseOpen = () => {
+                                    if (watcher !== session || es !== activeEventSource) return;
+                                    const wasLive = subscribed;
+                                    schedule(true);
+                                    if (!wasLive) refresh();
                                 };
-                                for (const event of ['subscription_succeeded', 'member_added', 'member_removed']) {
-                                    presence.bind('pusher:' + event, report);
+                                es.onopen = markSseOpen;
+                                es.addEventListener('connected', markSseOpen);
+                                es.addEventListener('presence', event => {
+                                    if (watcher !== session || es !== activeEventSource) return;
+                                    try {
+                                        const data = JSON.parse(event.data);
+                                        presenceLive = true;
+                                        if (options.onPresence && Array.isArray(data?.users)) {
+                                            options.onPresence(data.users);
+                                        }
+                                    } catch {
+                                        // Ignore malformed presence payloads.
+                                    }
+                                });
+                                es.onerror = () => {
+                                    if (watcher !== session || es !== activeEventSource) return;
+                                    presenceLive = false;
+                                    schedule(false);
+                                };
+                            }
+                        } else {
+                            channel = this.subscribe(roomCode, render, onExtraEvent);
+                            if (channel) {
+                                connection = window.pusherClient.connection;
+                                connection.bind('state_change', connectionChanged);
+                                channel.bind('pusher:subscription_succeeded', () => {
+                                    schedule(true);
+                                    refresh();
+                                });
+                                channel.bind('pusher:subscription_error', () => schedule(false));
+                                if (options.onPresence) {
+                                    presence = window.pusherClient.subscribe(`presence-${gameId}-${roomCode}`);
+                                    const report = () => {
+                                        const users = [];
+                                        presence.members.each(member => {
+                                            if (member.info?.username) users.push(member.info.username);
+                                        });
+                                        options.onPresence(users);
+                                    };
+                                    for (const event of ['subscription_succeeded', 'member_added', 'member_removed']) {
+                                        presence.bind('pusher:' + event, report);
+                                    }
                                 }
                             }
                         }

@@ -5,15 +5,25 @@ while Pusher network latency executes in background worker threads.
 """
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 from config import get_pusher_client
 from storage import get_storage
 from engine.delta import broadcast_tracker
+from engine.sse import get_sse_broker
 
 logger = logging.getLogger(__name__)
 
 # Worker pool dedicated to background Pusher I/O
 _broadcast_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gamehub-pusher")
+
+
+def get_realtime_backend() -> str:
+    """Return the active realtime backend ('sse' or 'pusher')."""
+    explicit = os.environ.get('REALTIME_BACKEND', '').strip().lower()
+    if explicit:
+        return explicit
+    return 'sse' if os.environ.get('K_SERVICE') else 'pusher'
 
 
 def broadcast_state_update(
@@ -58,7 +68,37 @@ def broadcast_state_update(
             status=state.get('status', 'lobby')
         )
 
-    # 2. Async Pusher dispatch in background thread pool
+    # 2. Dispatch via in-memory SSE broker or async Pusher worker pool
+    def _compute_state_event():
+        payload, is_delta = broadcast_tracker.get_broadcast_payload(
+            game_id=game_id,
+            room_code=code,
+            current_safe_state=client_safe,
+            force_full=force_full
+        )
+        if payload is None:
+            return None, None, False
+        actual_event = ('delta-state' if is_delta else 'full-state') if event_name == 'auto' else event_name
+        return actual_event, payload, is_delta
+
+    if get_realtime_backend() == 'sse':
+        broker = get_sse_broker()
+        if extra_events:
+            for extra_name, extra_data in extra_events:
+                try:
+                    broker.publish(target_channel, extra_name, extra_data)
+                except Exception as e:
+                    logger.error(f"[SSE] Failed extra event {target_channel}/{extra_name}: {e}")
+
+        actual_event, payload, is_delta = _compute_state_event()
+        if payload is not None:
+            try:
+                broker.publish(target_channel, actual_event, payload)
+                logger.info(f"[SSE] Dispatched {actual_event} to {target_channel} (delta={is_delta})")
+            except Exception as e:
+                logger.error(f"[SSE] Failed state broadcast to {target_channel}: {e}", exc_info=True)
+        return {'success': True}
+
     def _dispatch():
         client = get_pusher_client()
         if not client:
@@ -73,20 +113,9 @@ def broadcast_state_update(
                     logger.error(f"[Pusher] Failed extra event {target_channel}/{extra_name}: {e}")
 
         # Compute delta vs full state
-        payload, is_delta = broadcast_tracker.get_broadcast_payload(
-            game_id=game_id,
-            room_code=code,
-            current_safe_state=client_safe,
-            force_full=force_full
-        )
-
+        actual_event, payload, is_delta = _compute_state_event()
         if payload is None:
             return
-
-        if event_name == 'auto':
-            actual_event = 'delta-state' if is_delta else 'full-state'
-        else:
-            actual_event = event_name
 
         try:
             client.trigger(target_channel, actual_event, payload)

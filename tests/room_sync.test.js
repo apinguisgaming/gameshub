@@ -154,7 +154,7 @@ function createClock() {
     };
 }
 
-function createEnv({ pusherEnabled = true, initialState = makeSnapshot(1) } = {}) {
+function createEnv({ pusherEnabled = true, initialState = makeSnapshot(1), realtimeTransport = undefined, sseAvailable = undefined } = {}) {
     const clock = createClock();
     const fetchCalls = [];
     const stateQueue = [];
@@ -164,6 +164,46 @@ function createEnv({ pusherEnabled = true, initialState = makeSnapshot(1) } = {}
     const subscribed = [];
     const unsubscribed = [];
     const pusherInstances = [];
+    const eventSources = [];
+
+    class FakeEventSource {
+        constructor(url) {
+            this.url = url;
+            this.closed = false;
+            this.onopen = null;
+            this.onerror = null;
+            this.onmessage = null;
+            this.listeners = new Map();
+            eventSources.push(this);
+        }
+        addEventListener(type, fn) {
+            if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+            this.listeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+            const set = this.listeners.get(type);
+            if (set) set.delete(fn);
+        }
+        emit(type, data) {
+            const event = typeof data === 'string' ? { data } : { data: JSON.stringify(data) };
+            const set = this.listeners.get(type);
+            if (set) {
+                for (const fn of [...set]) fn(event);
+            }
+            if (type === 'message' && typeof this.onmessage === 'function') {
+                this.onmessage(event);
+            }
+        }
+        triggerOpen() {
+            if (typeof this.onopen === 'function') this.onopen({});
+        }
+        triggerError() {
+            if (typeof this.onerror === 'function') this.onerror({});
+        }
+        close() {
+            this.closed = true;
+        }
+    }
 
     class FakePusher {
         constructor(key, options) {
@@ -205,10 +245,13 @@ function createEnv({ pusherEnabled = true, initialState = makeSnapshot(1) } = {}
             user: { id: 1, name: 'alice' },
             pusherKey: pusherEnabled ? 'test-pusher-key' : '',
             pusherCluster: 'eu',
+            realtimeTransport,
+            sseAvailable,
         },
         sessionStorage,
         location: { href: 'http://localhost/' },
         Pusher: pusherEnabled ? FakePusher : undefined,
+        EventSource: FakeEventSource,
     });
 
     const documentObj = createListenerTarget({
@@ -295,6 +338,8 @@ function createEnv({ pusherEnabled = true, initialState = makeSnapshot(1) } = {}
         setServerState: (payload) => { currentServerState = payload; },
         getChannel: (name = 'connect_four-ABCD') => channels.get(name),
         getPusher: () => pusherInstances[0] || null,
+        getEventSource: () => eventSources.at(-1) || null,
+        eventSources,
         subscribed,
         unsubscribed,
     };
@@ -791,4 +836,126 @@ test('storage.saveDebounced coalesces writes and flushSaves / pagehide flush imm
     assert.equal(saveCalls().length, 3);
     assert.equal(saveCalls()[2].url, '/api/save/nexus_dex');
     assert.equal(env.window.listenerCount(), windowListenersBefore);
+});
+
+test('SSE mode connects with token URL and handles state, delta, presence, and room-closed events', async () => {
+    const env = createEnv({
+        pusherEnabled: true,
+        realtimeTransport: 'sse',
+        initialState: makeSnapshot(1, { status: 'waiting', players: ['alice'] }),
+    });
+    const rendered = [];
+    const presenceReports = [];
+    const heartbeatPresence = [];
+    let closedCount = 0;
+
+    const mp = env.GameHub.multiplayer('connect_four', {
+        onPresence: users => presenceReports.push([...users]),
+        onHeartbeat: (_reply, isLive) => heartbeatPresence.push(isLive),
+        onRoomClosed: () => { closedCount++; },
+    });
+
+    await mp.watchRoom('ABCD', state => rendered.push(structuredClone(state)));
+    const es = env.getEventSource();
+    assert.ok(es, 'expected EventSource instance');
+    assert.equal(env.getPusher(), null, 'should not initialize Pusher in SSE mode');
+    assert.equal(es.url, '/api/events/connect_four/ABCD?token=test-token');
+
+    // Presence marks presence live
+    es.emit('presence', { users: ['alice', 'bob'] });
+    assert.deepEqual(presenceReports, [['alice', 'bob']]);
+
+    // Full state event
+    es.emit('full-state', makeSnapshot(2, { status: 'playing', players: ['alice', 'bob'] }));
+    assert.equal(rendered.at(-1)._room_version, 2);
+
+    // Delta state event applied in place
+    const stateBeforeDelta = env.stateCalls().length;
+    es.emit('delta-state', makeDelta(2, { _room_version: 3, status: 'finished' }));
+    await env.clock.flush();
+    assert.equal(env.stateCalls().length, stateBeforeDelta);
+    assert.equal(rendered.at(-1)._room_version, 3);
+    assert.equal(rendered.at(-1).status, 'finished');
+
+    // state-update event
+    es.emit('state-update', makeSnapshot(4, { status: 'finished', winner: 'alice' }));
+    assert.equal(rendered.at(-1)._room_version, 4);
+    assert.equal(rendered.at(-1).winner, 'alice');
+
+    // Heartbeat reports presenceLive = true
+    await env.clock.advance(15000);
+    assert.ok(heartbeatPresence.includes(true));
+
+    // room-closed closes EventSource and invokes callback
+    es.emit('room-closed', {});
+    assert.equal(es.closed, true);
+    assert.equal(closedCount, 1);
+    mp.stopWatching();
+});
+
+test('SSE mode falls back to fast polling on error and recovers on onopen', async () => {
+    const env = createEnv({
+        pusherEnabled: false,
+        sseAvailable: true,
+        initialState: makeSnapshot(1),
+    });
+    const mp = env.GameHub.multiplayer('connect_four');
+    await mp.watchRoom('ABCD', () => {});
+    const es = env.getEventSource();
+    assert.ok(es);
+
+    const beforeOpen = env.stateCalls().length;
+    es.triggerOpen();
+    await env.clock.flush();
+    assert.equal(env.stateCalls().length, beforeOpen + 1);
+
+    // While live, polling interval is 30000ms
+    await env.clock.advance(29999);
+    assert.equal(env.stateCalls().length, beforeOpen + 1);
+    await env.clock.advance(1);
+    assert.equal(env.stateCalls().length, beforeOpen + 2);
+
+    // Error triggers fallback to 3000ms polling
+    const afterError = env.stateCalls().length;
+    es.triggerError();
+    await env.clock.advance(3000);
+    assert.equal(env.stateCalls().length, afterError + 1);
+
+    // Recovery on onopen triggers refresh and switches back to 30000ms
+    const beforeRecover = env.stateCalls().length;
+    es.triggerOpen();
+    await env.clock.flush();
+    assert.equal(env.stateCalls().length, beforeRecover + 1);
+    await env.clock.advance(29999);
+    assert.equal(env.stateCalls().length, beforeRecover + 1);
+    await env.clock.advance(1);
+    assert.equal(env.stateCalls().length, beforeRecover + 2);
+
+    mp.stopWatching();
+});
+
+test('SSE mode closes EventSource on stopWatching and pagehide', async () => {
+    const env = createEnv({ realtimeTransport: 'sse', initialState: makeSnapshot(1) });
+    const windowListenersBefore = env.window.listenerCount();
+    const docListenersBefore = env.document.listenerCount();
+    const mp = env.GameHub.multiplayer('connect_four');
+
+    await mp.watchRoom('ABCD', () => {});
+    const first = env.getEventSource();
+    assert.equal(first.closed, false);
+    mp.stopWatching();
+    assert.equal(first.closed, true);
+    assert.equal(env.clock.timerCount(), 0);
+    assert.equal(env.window.listenerCount(), windowListenersBefore);
+    assert.equal(env.document.listenerCount(), docListenersBefore);
+
+    await mp.watchRoom('ABCD', () => {});
+    const second = env.getEventSource();
+    assert.equal(second.closed, false);
+    env.window.dispatchEvent('pagehide');
+    await env.clock.flush();
+    assert.equal(second.closed, true);
+    assert.equal(env.clock.timerCount(), 0);
+    assert.equal(env.window.listenerCount(), windowListenersBefore);
+    assert.equal(env.document.listenerCount(), docListenersBefore);
 });

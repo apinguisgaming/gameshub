@@ -7,7 +7,9 @@
     <link href="https://fonts.googleapis.com/css2?family=Jost:wght@400;600;700;900&family=Space+Mono:wght@700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('static', filename='song_guesser/style.css') }}">
     <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
+    {% if realtime_transport != 'sse' %}
     <script src="https://js.pusher.com/7.0/pusher.min.js"></script>
+    {% endif %}
 {% endblock %}
 
 {% block body_class %}song-body{% endblock %}
