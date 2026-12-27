@@ -37,3 +37,16 @@ def test_hidden_games_and_empty_sections_are_omitted():
     assert 'href="/hidden/"' not in html
     assert 'heading-multiplayer' not in html
     assert 'heading-tools' not in html
+
+
+def test_online_card_counts_follow_room_limits():
+    games = [
+        GameManifest('pair', 'Pair', '', game_type='multiplayer', route_prefix='/pair',
+                     min_players=2, max_players=2),
+        GameManifest('group', 'Group', '', game_type='multiplayer', route_prefix='/group',
+                     min_players=3, max_players=8, tag='Multiplayer (outdated)'),
+    ]
+    with patch('engine.registry.get_all_games', return_value=games):
+        html = app.test_client().get('/').get_data(as_text=True)
+    assert 'Multiplayer (2)' in html and 'Multiplayer (3-8)' in html
+    assert 'outdated' not in html

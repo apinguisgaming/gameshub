@@ -618,3 +618,241 @@ def test_geo_bingo_judging_departures(monkeypatch):
     assert state["host"] == "Player1"
     assert state["judge_phase"]["target_player"] == "Player1"
     assert state["judge_phase"]["item_index"] == 0
+
+
+def test_secret_hitler_spectator_actions_forbidden():
+    room = Room("secret_hitler")
+    room.start()
+    viewer = room.join("Viewer")
+    before = room.state()
+    assert before["status"] == "playing"
+    assert before["phase"] == "nominating"
+    president = before["players"][before["president_index"]]
+    nominee = next(p for p in before["players"] if p != president)
+    for endpoint, payload in (
+        ("submit_vote", {"vote": "Ja"}),
+        ("nominate_chancellor", {"nominee": nominee}),
+        ("reset_game", {}),
+        ("perform_action", {"target": nominee}),
+    ):
+        assert viewer.post(f"{room.url}/{endpoint}", json=payload).status_code == 403
+        assert room.state() == before
+
+
+def test_secret_hitler_nomination_authorization():
+    room = Room("secret_hitler")
+    room.start()
+    before = room.state()
+    assert before["status"] == "playing"
+    assert before["phase"] == "nominating"
+    president = before["players"][before["president_index"]]
+    other = next(p for p in before["players"] if p != president)
+    candidate = next(p for p in before["players"] if p not in (president, other))
+    assert client(other).post(room.url + "/nominate_chancellor", json={"nominee": candidate}).status_code == 403
+    assert room.state() == before
+    assert client(president).post(room.url + "/nominate_chancellor", json={"nominee": president}).status_code == 400
+    assert room.state() == before
+
+
+def secret_government(count=5):
+    room = Room("secret_hitler")
+    for i in range(1, count):
+        room.join(f"Player{i}")
+    ok(room.host.post(room.url + "/start_game"))
+    state = room.state()
+    president = state["players"][state["president_index"]]
+    nominee = next(p for p in state["players"] if p != president)
+    return room, president, nominee
+
+
+def set_secret_phase(room, **values):
+    state = room.state()
+    state.update(values)
+    storage.get_storage().save_lobby("secret_hitler", room.code, state, status=state["status"],
+                                     player_count=len(state["players"]))
+
+
+@pytest.mark.parametrize("blind", [True, False])
+def test_secret_simultaneous_votes_and_private_legislation(monkeypatch, isolated_game, blind):
+    room, president, nominee = secret_government(10 if blind else 5)
+    viewer = room.join("Watcher")
+    settings = room.state()["settings"]
+    settings["blind_voting"] = blind
+    # Enact a fascist policy to exercise the different five- and ten-player boards.
+    deck = room.state()["deck"]
+    deck.remove("Fascist")
+    deck.insert(2, "Fascist")
+    set_secret_phase(room, settings=settings, deck=deck)
+    players = {name: client(name) for name in room.state()["players"]}
+    pres, chan = players[president], players[nominee]
+    assert chan.post(room.url + "/submit_vote", json={"vote": "Nein"}).status_code == 409
+    vote_state = ok(pres.post(room.url + "/nominate_chancellor", json={"nominee": nominee}))["state"]
+    token = vote_state["round_id"]
+    assert token
+    votes = {name: "Nein" if name == president else "Ja" for name in players}
+    ok(pres.post(room.url + "/submit_vote", json={"vote": "Nein", "round_id": token}))
+    assert ok(viewer.get(room.url + "/state"))["votes"] == {president: True}
+    assert pres.post(room.url + "/submit_vote", json={"vote": "Ja"}).status_code == 409
+    db = storage.get_storage()
+    original = db.load_versioned_lobby
+    version = original("secret_hitler", room.code)[1]
+    pending = [p for p in players if p != president]
+    barrier = Barrier(len(pending), timeout=5)
+
+    def synchronized_read(*args):
+        snapshot = original(*args)
+        if snapshot[1] == version:
+            barrier.wait()
+        return snapshot
+
+    with monkeypatch.context() as race, ThreadPoolExecutor(max_workers=len(pending)) as pool:
+        race.setattr(db, "load_versioned_lobby", synchronized_read)
+        requests = [pool.submit(players[p].post, room.url + "/action", json={
+            "action": "submit_vote", "vote": votes[p], "round_id": token
+        }) for p in pending]
+        for request in requests:
+            ok(request.result())
+    state = room.state()
+    assert state["votes"] == votes and state["elections"] == 1
+    assert len(state["deck"]) == 14 and len(state["hand"]) == 3
+    public = ok(viewer.get(room.url + "/state"))
+    assert public["last_result"]["details"] == ({} if blind else votes)
+    assert public["votes"] == {} and "my_hand" not in public
+    assert ok(pres.get(room.url + "/state"))["my_hand"] == state["hand"]
+    assert "my_hand" not in ok(chan.post(room.url + "/heartbeat"))["state"]
+    assert chan.post(room.url + "/chancellor_discard", json={"index": 0}).status_code == 409
+    assert pres.post(room.url + "/president_discard", json={"index": 0, "round_id": token}).status_code == 409
+    reply = ok(pres.post(room.url + "/president_discard", json={"index": 0}))
+    assert "my_hand" not in reply["state"] and "hand" not in reply
+    assert pres.post(room.url + "/president_discard", json={"index": 0}).status_code == 409
+    assert ok(chan.post(room.url + "/join"))["my_hand"] == state["hand"][1:]
+    ok(chan.post(room.url + "/chancellor_discard", data={"index": "0"}))
+    after = room.state()
+    assert not after["hand"]
+    if len(players) == 10:
+        assert after["phase"] == "executive_action" and after["pending_action"] == "investigate"
+    else:
+        assert after["phase"] == "nominating"
+    assert after["liberal_board"] + after["fascist_board"] == 1
+    for event in isolated_game.trigger.call_args_list:
+        payload = event.args[2]
+        assert set(payload.get("changes", payload)) == {"_room_version"}
+
+
+@pytest.mark.parametrize("agree", [True, False])
+def test_secret_veto_consent_and_refusal(agree):
+    room, president, nominee = secret_government()
+    pres, chan = client(president), client(nominee)
+    set_secret_phase(room, phase="legislative", legislative_step="chancellor_session",
+                     chancellor_nominee=nominee, hand=["Liberal", "Fascist"], fascist_board=5)
+    ok(chan.post(room.url + "/call_veto"))
+    assert not ok(pres.get(room.url + "/my_hand"))["hand"]
+    assert chan.post(room.url + "/respond_to_veto", json={"consent": True}).status_code == 403
+    ok(pres.post(room.url + "/respond_to_veto", json={"consent": agree}))
+    if agree:
+        assert room.state()["phase"] == "nominating" and room.state()["election_tracker"] == 1
+        assert room.state()["discard_pile"] == ["Liberal", "Fascist"]
+    else:
+        assert room.state()["legislative_step"] == "chancellor_session"
+        assert chan.post(room.url + "/propose_veto").status_code == 400
+        ok(chan.post(room.url + "/chancellor_discard", json={"index": 1}))
+        assert room.state()["liberal_board"] == 1
+
+
+@pytest.mark.parametrize("power", ["investigate", "peek", "special_election", "execution"])
+def test_secret_executive_actions(power):
+    room, president, target = secret_government()
+    pres, other = client(president), client(target)
+    payload = room.state()["deck"][:3] if power == "peek" else None
+    set_secret_phase(room, phase="executive_action", pending_action=power, action_payload=payload)
+    assert other.post(room.url + "/perform_action", json={"target": president}).status_code == 403
+    if power != "peek":
+        assert pres.post(room.url + "/end_action").status_code == 409
+        assert pres.post(room.url + "/perform_action", json={"target": president}).status_code == 400
+        ok(pres.post(room.url + "/perform_action", json={"target": target}))
+    if power in ("peek", "investigate"):
+        assert not ok(other.get(room.url + "/my_action"))["payload"]
+        assert "my_action" not in ok(other.get(room.url + "/state"))
+        assert ok(pres.post(room.url + "/join"))["my_action"] == room.state()["action_payload"]
+        assert pres.post(room.url + "/perform_action", json={"target": target}).status_code == 409
+        ok(pres.post(room.url + "/end_action"))
+        assert not room.state()["action_payload"]
+    elif power == "execution":
+        assert target in room.state()["dead_players"]
+    else:
+        assert ok(other.get(room.url + "/state"))["president"] == target
+
+
+@pytest.mark.parametrize("policy", ["Liberal", "Fascist"])
+def test_secret_team_result_once_and_reset(policy):
+    room, president, nominee = secret_government()
+    chan = client(nominee)
+    viewer = room.join("Watcher")
+    set_secret_phase(room, phase="legislative", legislative_step="chancellor_session",
+                     chancellor_nominee=nominee, hand=[policy, policy], liberal_board=4, fascist_board=5)
+    ok(chan.post(room.url + "/chancellor_discard", json={"index": 0}))
+    assert chan.post(room.url + "/chancellor_discard", json={"index": 0}).status_code == 409
+    state = room.state()
+    assert state["status"] == "game_over"
+    assert ok(viewer.get(room.url + "/state"))["all_roles"] == state["roles"]
+    db = storage.get_storage()
+    for name, role in state["roles"].items():
+        stats = db.get_stats(db.get_user_by_username(name)["id"], "secret_hitler")
+        assert stats["games_played"] == 1
+        assert stats["wins"] == int((role == "Liberal") == (policy == "Liberal"))
+    ok(room.host.post(room.url + "/reset_game"))
+    assert not room.state()["roles"] and room.state()["status"] == "lobby"
+    ok(room.host.post(room.url + "/start_game"))
+    assert not room.state().get("stats_recorded")
+    assert "all_roles" not in ok(viewer.get(room.url + "/state"))
+
+
+def test_secret_kick_and_host_transfer():
+    room, president, nominee = secret_government()
+    ok(client(president).post(room.url + "/nominate_chancellor", json={"nominee": nominee}))
+    target = nominee if nominee != "Host" else president
+    ok(room.host.post(room.url + "/kick_player", json={"name": target}))
+    assert client(target).get(room.url + "/state").status_code == 404
+    assert ok(client(target).post(room.url + "/heartbeat"))["room_closed"]
+    assert not ok(client(target).get(room.url + "/my_role"))["role"]
+    assert room.state()["phase"] == "nominating"
+    ok(room.host.post(room.url + "/leave"))
+    assert room.state()["host"] in room.state()["players"]
+
+
+@pytest.mark.parametrize("event", ["execution", "election", "leave"])
+def test_secret_leader_outcome(event):
+    room, _, _ = secret_government()
+    state = room.state()
+    leader = next(p for p, r in state["roles"].items() if r == "Hitler")
+    president = next(p for p in state["players"] if p != leader)
+    index = state["players"].index(president)
+    if event == "leave":
+        ok(client(leader).post(room.url + "/leave"))
+        assert room.state()["status"] == "lobby"
+        assert not room.state().get("stats_recorded")
+        return
+    if event == "execution":
+        set_secret_phase(room, phase="executive_action", pending_action="execution", president_index=index)
+        ok(client(president).post(room.url + "/perform_action", json={"target": leader}))
+        assert room.state()["winner"] == "Liberals"
+    else:
+        set_secret_phase(room, president_index=index, fascist_board=3)
+        ok(client(president).post(room.url + "/nominate_chancellor", json={"nominee": leader}))
+        for name in state["players"]:
+            ok(client(name).post(room.url + "/submit_vote", json={"vote": "Ja"}))
+        assert room.state()["winner"] == "Fascists"
+    assert room.state()["stats_recorded"] and room.state()["status"] == "game_over"
+
+
+def test_secret_reveal_only_executed_when_enabled():
+    room, _, _ = secret_government()
+    state = room.state()
+    target = next(p for p, role in state["roles"].items() if role == "Liberal")
+    viewer = room.join("Watcher")
+    set_secret_phase(room, dead_players=[target])
+    assert "revealed_roles" not in ok(viewer.get(room.url + "/state"))
+    set_secret_phase(room, settings={**state["settings"], "reveal_on_death": True})
+    view = ok(viewer.get(room.url + "/state"))
+    assert view["revealed_roles"] == {target: "Liberal"}
+    assert "all_roles" not in view

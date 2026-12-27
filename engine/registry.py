@@ -36,6 +36,13 @@ class GameManifest:
             return self.portal_section
         return 'multiplayer' if self.game_type == 'multiplayer' else 'singleplayer'
 
+    @property
+    def display_tag(self) -> str:
+        if self.game_type != 'multiplayer':
+            return self.tag
+        limits = str(self.min_players) if self.min_players == self.max_players else f'{self.min_players}-{self.max_players}'
+        return f'Multiplayer ({limits})'
+
     def to_dict(self) -> Dict[str, Any]:
         """Serializes manifest to dictionary for JSON/template consumption."""
         return asdict(self)

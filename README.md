@@ -202,9 +202,25 @@ the host goes offline. With no connected players, progression waits for
 the next request. The browser uses `watchRoom` with `renderActions`,
 `onPresence` and `onHeartbeat` to reconcile the same versioned state.
 
-When deploying these migrations, finish active Song Guesser and Geo Bingo
-matches first and refresh open tabs. Both clients use the shared
-`state-update` event. Older Geo Bingo tabs expect full Pusher payloads.
+### Adding games with voting and private turns
+
+Secret Hitler supplies a `turn_key(state)` to the round engine. The key
+describes the phase, office holder, legislative step and executive action.
+Ballots can arrive together because casting a vote leaves that key unchanged.
+When the key changes, the engine generates a fresh `round_id`. Send the
+current ID with actions so an old confirmation cannot discard a new hand.
+
+Only the acting player receives `my_hand` or `my_action` in their HTTP view.
+During voting, `votes` records who has voted. After counting, `last_result`
+includes individual choices only if blind voting is off. The browser
+compares election and reshuffle counters across snapshots for announcements.
+An explicit departure, kick or timeout of the player assigned Hitler returns
+the room to the lobby without awarding a win. A temporary disconnect has a
+five-minute grace period.
+
+Before deploying, finish active games and refresh open tabs. All five online
+games use the shared client. Older Geo Bingo and Secret Hitler tabs expect
+Pusher payloads that the new server replaces with version notifications.
 
 ## Running Locally
 

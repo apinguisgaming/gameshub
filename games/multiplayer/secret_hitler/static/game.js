@@ -17,31 +17,23 @@
         };
 
         var cfg = window.GAMEHUB_CONFIG || {};
-        var pusherKey = cfg.pusherKey || "";
-        var pusherCluster = cfg.pusherCluster || "eu";
-        Pusher.logToConsole = false;
-        var pusher = new Pusher(pusherKey, {
-            cluster: pusherCluster,
-            channelAuthorization: {
-                endpoint: '/pusher/auth',
-                headersProvider: function () {
-                    const token = window.GAMEHUB_TOKEN || sessionStorage.getItem('gamehub_token');
-                    return token ? { 'X-Auth-Token': token } : {};
+        const mp = GameHub.multiplayer('secret_hitler', {
+            playerView: true,
+            renderActions: true,
+            fallbackInterval: 1000,
+            onPresence: syncOnlineStatus,
+            onRoomClosed: showRoomBrowser,
+            onHeartbeat(reply, present) {
+                if (reply.room_closed) return showRoomBrowser();
+                if (!present && currentGameState) {
+                    syncOnlineStatus(currentGameState.players.filter(p => !(reply.offline || []).includes(p)));
                 }
             }
         });
 
-        pusher.connection.bind('state_change', function (states) {
-            console.log('%c[SecretHitler Pusher Connection]', 'color: #38d9a9; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;', states.current);
-        });
-
-        var channel = null;
-        var presenceChannel = null;
-
         var currentRoomCode = "";
         var myName = (window.GAMEHUB_USER && window.GAMEHUB_USER.username) || (cfg.user && cfg.user.username) || "";
         var lastPhase = ""; // Track for animation
-        var currentRenderedPlayers = [];
         var currentLogCount = 0;
         var isBannerBusy = false;
         var currentGameState = null;
@@ -50,36 +42,6 @@
 
         // Setup global AJAX timeout (8s)
         $.ajaxSetup({ timeout: 8000 });
-
-        // Automatically inject currentRoomCode into all requests (auth token handled by tab-auth.js)
-        $.ajaxPrefilter(function (options, originalOptions, jqXHR) {
-            let activeCode = currentRoomCode || (currentGameState && currentGameState.room_code) || Store.getSession('active_room') || (window.location.hash ? window.location.hash.substring(1).toUpperCase().trim() : '');
-            if (activeCode) {
-                if (!currentRoomCode) currentRoomCode = activeCode;
-                if (options.type && options.type.toUpperCase() === 'POST') {
-                    if (typeof options.data === 'string') {
-                        if (options.data.indexOf('room_code=') === -1) {
-                            options.data += (options.data ? '&' : '') + 'room_code=' + encodeURIComponent(activeCode);
-                        }
-                    } else if (typeof FormData !== 'undefined' && options.data instanceof FormData) {
-                        if (!options.data.has('room_code')) {
-                            options.data.append('room_code', activeCode);
-                        }
-                    } else if (typeof options.data === 'object' && options.data !== null) {
-                        if (!options.data.room_code) {
-                            options.data.room_code = activeCode;
-                        }
-                    } else if (!options.data) {
-                        options.data = 'room_code=' + encodeURIComponent(activeCode);
-                    }
-                } else if (options.type && options.type.toUpperCase() === 'GET') {
-                    if (options.url.indexOf('room_code=') === -1 && options.url.indexOf('/' + activeCode + '/') === -1) {
-                        let sep = options.url.indexOf('?') === -1 ? '?' : '&';
-                        options.url += sep + 'room_code=' + encodeURIComponent(activeCode);
-                    }
-                }
-            }
-        });
 
         $(document).ready(function () {
             if (window.GAMEHUB_USER && window.GAMEHUB_USER.username) {
@@ -105,14 +67,14 @@
         });
 
         function showRoomBrowser() {
-            stopHeartbeatLoop();
-            if (presenceChannel) {
-                try {
-                    presenceChannel.unbind_all();
-                    pusher.unsubscribe(presenceChannel.name);
-                } catch(e) {}
-                presenceChannel = null;
-            }
+            mp.stopWatching();
+            Store.removeSession('active_room');
+            currentGameState = null;
+            lastPhase = '';
+            currentLogCount = 0;
+            $('#role-reveal-modal, #modal-overlay, #log-modal, #avatar-modal').hide();
+            $('#phase-overlay, #announcement-overlay').removeClass('active');
+            $('#action-box, #my-role-name, #my-role-info, #log-content, #modal-content-area').empty();
             currentRoomCode = "";
             window.location.hash = "";
             $('.screen').hide();
@@ -125,6 +87,10 @@
                     }
                 }, 3000);
             }
+        }
+
+        function escapedText(value) {
+            return $('<span>').text(value).html();
         }
 
         function loadRoomList(silent) {
@@ -144,8 +110,8 @@
                         <div style="display:flex; justify-content:space-between; align-items:center; background:#222; border:2px solid #444; padding:12px 16px;">
                             <div>
                                 <span style="font-size:18px; font-weight:900; letter-spacing:2px; color:var(--text-gold);">${r.room_code}</span>
-                                <span style="font-size:12px; color:#aaa; margin-left:10px;">Host: <strong>${r.host_username || 'Unbekannt'}</strong></span>
-                                <div style="font-size:11px; color:#888; margin-top:3px;">Spieler: ${r.player_count}/10 • Status: ${statusLabel}</div>
+                                <span style="font-size:12px; color:#aaa; margin-left:10px;">Host: <strong>${escapedText(r.host_username || 'Unbekannt')}</strong></span>
+                                <div style="font-size:11px; color:#888; margin-top:3px;">Spieler: ${r.player_count}/${window.GAME_CONFIG?.max_players || 10} • Status: ${statusLabel}</div>
                             </div>
                             <button onclick="joinRoom('${r.room_code}')" class="btn" style="width:auto; padding:6px 14px; font-size:12px; background:white; color:black; font-weight:800;">${btnLabel}</button>
                         </div>
@@ -157,18 +123,16 @@
             });
         }
 
-        function createRoom() {
-            let savedAvatar = Store.get('avatar_pref');
-            let savedStyle = Store.get('style_pref');
-            $.post('/secret-hitler/create_room', { avatar_pref: savedAvatar, style_pref: savedStyle }, function (res) {
-                if (res.success && res.room_code) {
-                    joinRoom(res.room_code);
-                } else {
-                    showModal("Fehler", res.error || "Konnte Raum nicht erstellen.");
-                }
-            }).fail(function () {
-                showModal("Fehler", "Serverfehler beim Erstellen.");
-            });
+        async function createRoom() {
+            try {
+                const reply = await mp.createRoom({
+                    avatar_pref: Store.get('avatar_pref'), style_pref: Store.get('style_pref')
+                });
+                if (!reply.room_code) throw new Error(reply.error);
+                await joinRoom(reply.room_code);
+            } catch (error) {
+                showModal("Fehler", error.message, null, true);
+            }
         }
 
         function joinRoomByInput() {
@@ -180,7 +144,8 @@
             joinRoom(code);
         }
 
-        function joinRoom(code) {
+        async function joinRoom(code) {
+            if (currentRoomCode) return;
             code = code.toUpperCase().trim();
             currentRoomCode = code;
             if (roomListTimer) { clearInterval(roomListTimer); roomListTimer = null; }
@@ -189,127 +154,49 @@
             $('.active-room-display').text(code);
             Store.setSession('active_room', code);
 
-            // Subscribe to room-scoped channel
-            if (channel) {
-                channel.unbind_all();
-                pusher.unsubscribe(channel.name);
-            }
-            console.log('%c[SecretHitler] Subscribing:', 'color: #ffd43b; font-weight: bold; background: #2a2200; padding: 2px 6px; border-radius: 3px;', 'secret_hitler-' + code);
-            channel = pusher.subscribe('secret_hitler-' + code);
-            channel.bind('pusher:subscription_succeeded', function () {
-                console.log('%c[SecretHitler] Pusher Channel verbunden! ✅', 'color: #51cf66; font-weight: bold; background: #1a2a1a; padding: 2px 6px; border-radius: 3px;');
-            });
-            const handleStateBroadcast = data => {
-                if (window.GameDelta) window.GameDelta.logUpdate('SecretHitler', data);
-                updateUI(data);
-            };
-            channel.bind('state-update', handleStateBroadcast);
-            channel.bind('delta-state', handleStateBroadcast);
-            channel.bind('full-state', handleStateBroadcast);
-
-            channel.bind('game-reset', function () {
-                console.log('%c[SecretHitler] In-Memory Game Reset', 'color: #51cf66; font-weight: bold;');
-                $('#log-modal').fadeOut(200);
-                $('#phase-overlay').hide();
-                $('#announcement-overlay').hide();
-                $('#reshuffle-toast').hide();
-                if (currentGameState) {
-                    currentGameState.status = 'lobby';
-                    updateUI(currentGameState);
-                } else {
-                    $('.screen').hide();
-                    $('#lobby-screen').show();
-                }
-            });
-            channel.bind('force-kick', data => {
-                if (data.name === myName) {
-                    Store.setSession('manual_leave', 'true');
-                    showRoomBrowser();
-                }
-            });
-            channel.bind('policy-enacted', data => {
-                triggerAnnouncement(data.type);
-            });
-            channel.bind('reshuffle-notification', () => {
-                $('#reshuffle-toast').fadeIn().delay(2000).fadeOut();
-            });
-
-            // Subscribe to presence channel for instant online/offline indicators
-            if (presenceChannel) {
-                try {
-                    presenceChannel.unbind_all();
-                    pusher.unsubscribe(presenceChannel.name);
-                } catch(e) {}
-                presenceChannel = null;
-            }
             try {
-                presenceChannel = pusher.subscribe('presence-secret_hitler-' + code);
-                presenceChannel.bind('pusher:subscription_succeeded', function(members) {
-                    let online = [];
-                    members.each(function(m) {
-                        if (m.info && m.info.username) online.push(m.info.username);
-                    });
-                    syncOnlineStatus(online);
+                const state = await mp.joinRoom(code, {
+                    avatar_pref: Store.get('avatar_pref'), style_pref: Store.get('style_pref'),
+                    uuid: Store.getUUID(myName)
                 });
-                presenceChannel.bind('pusher:member_added', function(member) {
-                    if (member.info && member.info.username) {
-                        markPlayerOnline(member.info.username);
-                    }
-                });
-                presenceChannel.bind('pusher:member_removed', function(member) {
-                    if (member.info && member.info.username) {
-                        markPlayerOffline(member.info.username);
-                    }
-                });
-            } catch(e) {}
-
-            joinGame(code);
-            startHeartbeatLoop();
-        }
-
-        // --- CORE FUNCTIONS ---
-        function joinGame(code) {
-            let savedAvatar = Store.get('avatar_pref');
-            let savedStyle = Store.get('style_pref');
-            let storedUUID = Store.getUUID(myName) || '';
-
-            $.post('/secret-hitler/join_game', {
-                room_code: code,
-                avatar_pref: savedAvatar,
-                style_pref: savedStyle,
-                uuid: storedUUID
-            }, function (res) {
-                if (res.error) {
-                    showModal("Fehler", res.error);
-                    showRoomBrowser();
-                } else {
-                    if (res.your_uuid) Store.setUUID(myName, res.your_uuid);
-                    updateUI(res);
-                }
-            }).fail(function () {
-                showModal("Verbindungsfehler", "Konnte Raum nicht betreten.");
+                if (currentRoomCode !== code) return;
+                if (state.error) throw new Error(state.error);
+                if (state.your_uuid) Store.setUUID(myName, state.your_uuid);
+                updateUI(state);
+                mp.watchRoom(code, updateUI);
+            } catch (error) {
                 showRoomBrowser();
-            });
+                showModal("Fehler", error.message, null, true);
+            }
         }
 
         function leaveGame() {
             safeAction("Raum wirklich verlassen?", function () {
-                $.post('/secret-hitler/leave_game', function () {
-                    Store.setSession('manual_leave', 'true');
-                    Store.removeSession('active_room');
-                    showRoomBrowser();
-                });
+                mp.leaveRoom(currentRoomCode).catch(() => showModal("Fehler", "Verbindungsfehler", null, true));
+                showRoomBrowser();
             });
         }
 
-        // --- UI RENDERER ---
         function updateUI(data) {
-            if (window.GameDelta) {
-                currentGameState = window.GameDelta.apply(currentGameState, data);
-            } else {
-                currentGameState = data;
+            if (!data || data.room_code !== currentRoomCode ||
+                data._room_version <= currentGameState?._room_version) return;
+            const previous = currentGameState;
+            currentGameState = data;
+            if (previous && data.status === 'lobby' && previous.status !== 'lobby') {
+                lastPhase = '';
+                currentLogCount = 0;
+                $('#log-modal, #role-reveal-modal, #modal-overlay, #reshuffle-toast').hide();
+                $('#phase-overlay, #announcement-overlay').removeClass('active');
+                $('#action-box, #my-role-name, #my-role-info, #log-content, #modal-content-area').empty();
             }
-            data = currentGameState;
+            if (previous && previous.status === 'playing') {
+                if (data.elections > previous.elections && data.last_result) showVoteBanner(data.last_result);
+                const executed = data.dead_players.find(p => !previous.dead_players.includes(p));
+                if (executed && data.revealed_roles?.[executed]) triggerAnnouncement('Reveal_' + data.revealed_roles[executed]);
+                if (data.reshuffles > previous.reshuffles) $('#reshuffle-toast').fadeIn().delay(2000).fadeOut();
+                if (data.last_enacted && data.liberal_board + data.fascist_board >
+                    previous.liberal_board + previous.fascist_board) triggerAnnouncement(data.last_enacted);
+            }
             if (data && data.room_code) {
                 currentRoomCode = data.room_code;
                 Store.setSession('active_room', currentRoomCode);
@@ -331,31 +218,22 @@
             else if (data.status === 'game_over') targetScreen = 'summary-screen'; // Phase 7: Summary
             else targetScreen = 'lobby-screen';
 
+            if (targetScreen === 'summary-screen') renderGameOver(data);
             if (currentScreen !== targetScreen) {
                 $('.screen').hide();
                 $('#' + targetScreen).fadeIn(300);
 
                 // Refresh role info when entering game screen
-                if (targetScreen === 'game-screen') fetchMyRole();
+                if (targetScreen === 'game-screen' && amIPlayer) fetchMyRole();
 
-                // Ensure Summary Screen HTML exists if we just switched to it
-                if (targetScreen === 'summary-screen') renderGameOver(data);
             }
 
             // 3. Render Specific Screen Logic
             if (data.status === 'lobby') {
                 updateLobby(data);
             }
-            else if (data.status === 'game_over') {
-                renderGameOver(data);
-            }
-            else {
+            else if (data.status === 'playing') {
                 // --- PLAYING STATE ---
-
-                // A. Race Condition Fix: Check for Injected Vote Result FIRST
-                if (data.vote_result) {
-                    showVoteBanner(data.vote_result);
-                }
 
                 // B. Phase Banner Logic
                 if (lastPhase !== data.phase) {
@@ -409,6 +287,8 @@
         }
 
         function triggerPhaseBanner(phase, data) {
+            if (currentGameState?.status !== 'playing' || currentGameState.phase !== phase ||
+                currentRoomCode !== data.room_code) return;
 
             // 1. CHECK FOR CONFLICTS
             if ($('#announcement-overlay').css('display') !== 'none') {
@@ -459,14 +339,15 @@
                         if (p !== myName && !data.dead_players.includes(p)) {
                             let isDisabled = false, reason = "";
                             if (p === data.prev_chan) { isDisabled = true; reason = "(Term Limit)"; }
-                            if (data.players.length > 5 && p === data.prev_pres) { isDisabled = true; reason = "(Term Limit)"; }
+                            if (data.players.filter(name => !data.dead_players.includes(name)).length > 5 && p === data.prev_pres) { isDisabled = true; reason = "(Term Limit)"; }
 
+                            const btn = $('<button class="btn btn-neutral"></button>').text(p);
                             if (isDisabled) {
-                                box.append(`<button class="btn btn-neutral" style="opacity:0.5; cursor:not-allowed;" onclick="showModal('Invalid', 'Player is term limited.', null, true, 'OK')">${p} <span style='font-size:10px'>${reason}</span></button>`);
+                                btn.css('opacity', 0.5).prop('disabled', true).append($('<small>').text(' ' + reason));
                             } else {
-                                // OPTIMISTIC UPDATE
-                                box.append(`<button class="btn btn-neutral" onclick="safeAction('Nominate ${p}?', () => optimisticPost('/secret-hitler/nominate_chancellor', {nominee:'${p}'}, this))">${p}</button>`);
+                                btn.click(() => safeAction(`Nominate ${p}?`, () => optimisticPost('nominate_chancellor', {nominee:p}, btn[0])));
                             }
+                            box.append(btn);
                         }
                     });
                 } else {
@@ -484,7 +365,7 @@
                 }
             }
             else if (data.phase === 'legislative') {
-                if (data.legislative_step === 'veto_agenda') {
+                if (data.legislative_step === 'veto_consent') {
                     if (myName === data.president) {
                         txt.text("Chancellor proposes a Veto. Agree?");
                         // OPTIMISTIC UPDATE
@@ -500,42 +381,35 @@
                 if (myName === activePlayer) {
                     txt.text(isPresStep ? "Select a Policy to DISCARD" : "Select a Policy to ENACT");
                     let handDiv = $('<div class="card-hand"></div>');
-                    let handUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/my_hand') : '/secret-hitler/my_hand';
-                    
-                    $.get(handUrl, function (handRes) {
-                        let handCards = (handRes && handRes.hand) ? handRes.hand : [];
-                        handDiv.empty();
-                        handCards.forEach((card, i) => {
-                            let cls = (card === 'Liberal') ? 'card-lib' : 'card-fas';
-                            let btn = $(`<div class="card-btn ${cls}"></div>`);
+                    const handCards = data.my_hand || [];
+                    handCards.forEach((card, i) => {
+                        let cls = (card === 'Liberal') ? 'card-lib' : 'card-fas';
+                        let btn = $(`<div class="card-btn ${cls}"></div>`);
 
-                            // CARD CLICK ANIMATION LOGIC
-                            if (isPresStep) {
-                                btn.click(function () {
-                                    let self = this;
-                                    safeAction('DISCARD this policy?', function () {
-                                        $(self).addClass('discarding'); // Fly away
-                                        let discardUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/president_discard') : '/secret-hitler/president_discard';
-                                        $.post(discardUrl, { index: i });
-                                    });
+                        // CARD CLICK ANIMATION LOGIC
+                        if (isPresStep) {
+                            btn.click(function () {
+                                let self = this;
+                                safeAction('DISCARD this policy?', function () {
+                                    $(self).addClass('discarding'); // Fly away
+                                    optimisticPost('president_discard', { index: i }, self);
                                 });
-                            } else {
-                                let cardToDiscard = (i === 0) ? 1 : 0;
-                                btn.click(function () {
-                                    let self = this;
-                                    safeAction('ENACT this policy?', function () {
-                                        let enactUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/chancellor_discard') : '/secret-hitler/chancellor_discard';
-                                        $.post(enactUrl, { index: cardToDiscard });
-                                    });
+                            });
+                        } else {
+                            let cardToDiscard = (i === 0) ? 1 : 0;
+                            btn.click(function () {
+                                let self = this;
+                                safeAction('ENACT this policy?', function () {
+                                    optimisticPost('chancellor_discard', { index: cardToDiscard }, self);
                                 });
-                            }
-                            handDiv.append(btn);
-                        });
+                            });
+                        }
+                        handDiv.append(btn);
                     });
                     box.append(handDiv);
 
                     if (!isPresStep && data.fascist_board === 5 && !data.veto_declined) {
-                        let vetoUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/call_veto') : '/secret-hitler/call_veto';
+                        const vetoUrl = 'call_veto';
                         box.append(`<div style="width:100%; margin-top:15px; border-top:1px solid rgba(255,255,255,0.2); padding-top:10px;">
                     <button class="btn btn-gold" style="font-size:14px; padding:10px;" onclick="safeAction('Propose Veto to President?', () => optimisticPost('${vetoUrl}', {}, this))">⚠ PROPOSE VETO</button>
                 </div>`);
@@ -545,46 +419,25 @@
             else if (data.phase === 'executive_action') {
                 if (myName === data.president) {
                     let action = data.pending_action;
-                    if (data.has_action_payload || data.action_payload) {
+                    if (data.my_action != null) {
                         txt.text("Action Complete. Review info.");
-                        let btn = $(`<button class="btn btn-gold">VIEW RESULT</button>`);
-                        btn.click(function () {
-                            let actionUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/my_action') : '/secret-hitler/my_action';
-                            let endUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/end_action') : '/secret-hitler/end_action';
-                            $.get(actionUrl, function (res) {
-                                let content = res.payload;
-                                if (Array.isArray(content)) {
-                                    content = content.join(', ');
-                                } else if (!content && data.action_payload) {
-                                    content = data.action_payload;
-                                }
-                                showModal('EXECUTIVE ACTION RESULT', String(content || 'Action Complete'), () => optimisticPost(endUrl, {}, btn[0]), false, 'ACKNOWLEDGE');
-                            });
+                        const btn = $('<button class="btn btn-gold">VIEW RESULT</button>');
+                        btn.click(() => {
+                            const result = Array.isArray(data.my_action) ? data.my_action.join(', ') : data.my_action;
+                            showModal('EXECUTIVE ACTION RESULT', result, () => {
+                                if (data.round_id === currentGameState?.round_id) optimisticPost('end_action', {}, btn[0]);
+                            }, false, 'ACKNOWLEDGE');
                         });
                         box.append(btn);
                     } else {
-                        if (action === 'peek') {
-                            txt.text("Policy Peek: Review Top 3 Cards");
-                            let peekBtn = $(`<button class="btn btn-gold">PEEK TOP 3 POLICIES</button>`);
-                            peekBtn.click(function () {
-                                let peekUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/my_action') : '/secret-hitler/my_action';
-                                let endUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/end_action') : '/secret-hitler/end_action';
-                                $.get(peekUrl, function (res) {
-                                    let cards = Array.isArray(res.payload) ? res.payload.join(', ') : (res.payload || 'No cards');
-                                    showModal('POLICY PEEK', cards, () => optimisticPost(endUrl, {}, peekBtn[0]), false, 'ACKNOWLEDGE');
-                                });
-                            });
-                            box.append(peekBtn);
-                        } else {
-                            let verb = action === 'execution' ? "EXECUTE" : (action === 'investigate' ? "INVESTIGATE" : "ELECT SPECIAL");
-                            txt.text(`Select a player to ${verb}`);
-                            data.players.forEach(p => {
-                                if (p !== myName && !data.dead_players.includes(p)) {
-                                    let actionUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/perform_action') : '/secret-hitler/perform_action';
-                                    box.append(`<button class="btn btn-neutral" onclick="safeAction('${verb} ${p}?', () => optimisticPost('${actionUrl}', {target:'${p}'}, this))">${p}</button>`);
-                                }
-                            });
-                        }
+                        const verb = action === 'execution' ? "EXECUTE" : (action === 'investigate' ? "INVESTIGATE" : "ELECT SPECIAL");
+                        txt.text(`Select a player to ${verb}`);
+                        data.players.forEach(p => {
+                            if (p === myName || data.dead_players.includes(p)) return;
+                            const btn = $('<button class="btn btn-neutral"></button>').text(p);
+                            btn.click(() => safeAction(`${verb} ${p}?`, () => optimisticPost('perform_action', {target:p}, btn[0])));
+                            box.append(btn);
+                        });
                     }
                 } else { txt.text(`President ${data.president} is performing an Executive Action...`); }
             }
@@ -640,7 +493,7 @@
                     let kickBtn = $(`<button class="kick-button" title="Kick Player">✕</button>`);
                     kickBtn.click((e) => {
                         e.stopPropagation(); // Prevent clicking row
-                        safeAction(`Kick ${p}?`, () => $.post('/secret-hitler/kick_player', { name: p }));
+                        safeAction(`Kick ${p}?`, () => optimisticPost('kick_player', { name: p }));
                     });
 
                     // Assemble
@@ -673,11 +526,11 @@
                 }
 
                 // 4. Name & Host Badge
-                let nameHtml = `${p}`;
+                let nameHtml = escapedText(p);
                 if (isHost) {
                     nameHtml += ` <span class="host-badge">HOST</span>`;
                 }
-                row.find('.lobby-name').html(nameHtml);
+                row.data('player-name', p).find('.lobby-name').html(nameHtml);
 
                 // 5. Kick Button Visibility
                 if (myName === data.host && !isMe) {
@@ -741,13 +594,7 @@
                 if (isHost) {
                     btn.removeClass('disabled-btn');
                     btn.click(() => {
-                        let willBeActive = !btn.hasClass('active');
-                        btn.toggleClass('active', willBeActive);
-                        btn.find('.s-status').text(willBeActive ? 'ENABLED' : 'DISABLED');
-                        if (currentGameState && currentGameState.settings) {
-                            currentGameState.settings[settingId] = willBeActive;
-                        }
-                        optimisticPost('/secret-hitler/toggle_setting', { setting: settingId });
+                        optimisticPost('toggle_setting', { setting: settingId }, btn);
                     });
                 } else {
                     btn.addClass('disabled-btn');
@@ -771,7 +618,11 @@
 
         // --- HELPER UI ---
         function safeAction(msg, action) {
-            showModal("CONFIRM", msg, action, false);
+            const code = currentRoomCode;
+            const turn = currentGameState?.round_id;
+            showModal("CONFIRM", msg, () => {
+                if (code === currentRoomCode && turn === currentGameState?.round_id) action();
+            }, false);
         }
 
         function showModal(title, text, yesCallback, isAlert, yesText = "CONFIRM") {
@@ -842,7 +693,7 @@
             let activeCode = currentRoomCode || (currentGameState && currentGameState.room_code) || Store.getSession('active_room') || (window.location.hash ? window.location.hash.substring(1).toUpperCase().trim() : '');
             let roleUrl = activeCode ? ('/secret-hitler/' + activeCode + '/get_my_role') : '/secret-hitler/get_my_role';
             $.get(roleUrl, function (data) {
-                if (!data || !data.role) return;
+                if (activeCode !== currentRoomCode || currentGameState?.status !== 'playing' || !data?.role) return;
                 // 1. Set the Name and Info Text
                 $('#my-role-name').text(data.role);
                 $('#my-role-info').text(data.info);
@@ -875,11 +726,14 @@
         function updateLogs(data) {
             if (!data.logs) return;
 
-            // Only append NEW logs
+            if (currentLogCount === 0 || currentLogCount >= 100) {
+                $('#log-content').empty();
+                currentLogCount = 0;
+            }
             if (data.logs.length > currentLogCount) {
                 let newLogs = data.logs.slice(currentLogCount);
                 newLogs.forEach(l => {
-                    $('#log-content').append(`<div class="log-entry">- ${l}</div>`);
+                    $('#log-content').append(`<div class="log-entry">- ${escapedText(l)}</div>`);
                 });
 
                 // Scroll to bottom
@@ -913,7 +767,7 @@
                 // 2. CREATE CARD (If doesn't exist)
                 if (card.length === 0) {
                     card = $(`
-                <div id="${safeId}" class="player-card ${styleClass}"> <!-- Added styleClass here -->
+                <div id="${safeId}" class="player-card">
                     <div class="role-badge badge-pres" style="display:none; background:#e67e22; border:1px solid white;">PRESIDENT</div>
                     <div class="role-badge badge-chan" style="display:none; background:#7f8c8d; border:1px solid white;">CHANCELLOR</div>
                     <div class="crown" style="display:none; position:absolute; top:4px; right:4px; font-size:16px;">👑</div>
@@ -921,13 +775,13 @@
                     <div class="disconnect-icon">⚠️</div>
                     <div class="kick-btn" style="display:none; position:absolute; top:-5px; left:-5px; background:red; color:white; width:15px; height:15px; border-radius:0; font-size:10px; justify-content:center; align-items:center; cursor:pointer;">x</div>
 
-                    <div class="avatar-circle" style="background-image: url('${bgUrl}');"></div>
+                    <div class="avatar-circle"></div>
 
-                    <div style="font-size:14px; font-weight:bold; overflow:hidden; text-overflow:ellipsis; width:100%; text-align:center;">${p}</div>
+                    <div style="font-size:14px; font-weight:bold; overflow:hidden; text-overflow:ellipsis; width:100%; text-align:center;">${escapedText(p)}</div>
                     <div class="vote-bubble" style="color:#7f8c8d; bottom: 5px;">...</div>
                 </div>
             `);
-                    card.find('.kick-btn').click((e) => { e.stopPropagation(); safeAction(`Kick ${p}?`, () => $.post('/secret-hitler/kick_player', { name: p })); });
+                    card.find('.kick-btn').click((e) => { e.stopPropagation(); safeAction(`Kick ${p}?`, () => optimisticPost('kick_player', { name: p })); });
                     container.append(card);
                 }
 
@@ -935,7 +789,7 @@
 
                 // NEW: Update Style Class (Remove old ones, add new one)
                 card.removeClass('style_standard style_classified style_blueprint style_noir style_executive style_industrial style_propaganda style_archive style_terminal style_bauhaus style_imperial style_uniform');
-                card.addClass(styleClass);
+                card.data('player-name', p).addClass(styleClass);
 
                 // Update Avatar
                 card.find('.avatar-circle').css('background-image', `url('${bgUrl}')`);
@@ -981,37 +835,28 @@
             box.find('button').prop('disabled', true);
             if (btn && btn !== window) $(btn).addClass('processing');
             txt.text("Vote Registered. Waiting...");
-            if (currentGameState && currentGameState.votes) {
-                currentGameState.votes[myName] = vote;
-            }
             optimisticPost('/secret-hitler/submit_vote', { vote: vote }, btn);
         }
         window.castVote = castVote;
 
-        function optimisticPost(url, data, btnElement) {
-            const isValidBtn = btnElement && btnElement !== window && (btnElement.nodeType || btnElement.jquery);
-            if (isValidBtn) $(btnElement).addClass('processing').prop('disabled', true);
-            if (!data) data = {};
-            let activeCode = currentRoomCode || (currentGameState && currentGameState.room_code) || Store.getSession('active_room') || '';
-            if (activeCode && typeof data === 'object' && !data.room_code) {
-                data.room_code = activeCode;
+        async function optimisticPost(url, data = {}, btnElement, onSuccess) {
+            const code = currentRoomCode;
+            if (!code) return;
+            const btn = btnElement && $(btnElement);
+            if (btn) btn.addClass('processing').prop('disabled', true);
+            try {
+                const reply = await mp.action(code, url.split('/').pop(), { ...data, round_id: currentGameState?.round_id });
+                if (currentRoomCode !== code) return;
+                if (reply.error) throw new Error(reply.error);
+                if (onSuccess) onSuccess(reply);
+            } catch (error) {
+                if (currentRoomCode !== code) return;
+                if (currentGameState?.status === 'playing') renderActionDesk(currentGameState);
+                showModal("Fehler", error.message, null, true);
+            } finally {
+                if (btn) btn.removeClass('processing').prop('disabled', false);
             }
-            $.post(url, data, function (res) {
-                if (res.error) {
-                    if (isValidBtn) $(btnElement).removeClass('processing').prop('disabled', false);
-                    showModal("Error", res.error, null, true);
-                }
-            }).fail(function (xhr) {
-                if (isValidBtn) $(btnElement).removeClass('processing').prop('disabled', false);
-                let err = (xhr.responseJSON && xhr.responseJSON.error) || (xhr.statusText === 'timeout' ? 'Zeitüberschreitung (Timeout)' : 'Verbindungsfehler');
-                showModal("Fehler", err, null, true);
-            });
         }
-        $('#join-btn').click(() => {
-            let n = $('#username').val();
-            if (!n) showModal("Alert", "Please enter a name", null, true, "OK");
-            else joinGame(n);
-        });
 
         function openAvatarModal() {
             // Get the freshest data from global storage
@@ -1052,7 +897,7 @@
 
                     $('.avatar-option').removeClass('selected');
                     $(this).addClass('selected');
-                    $.post('/secret-hitler/set_avatar', { avatar: id }, function (res) {
+                    optimisticPost('set_avatar', { avatar: id }, null, function (res) {
                         if (res.success) Store.set('avatar_pref', id);
                         else showModal("Error", res.error, null, true);
                     });
@@ -1091,7 +936,7 @@
                     let self = this;
 
                     // Try to set style
-                    $.post('/secret-hitler/set_style', { style: s.id }, function (res) {
+                    optimisticPost('set_style', { style: s.id }, null, function (res) {
                         if (res.success) {
                             Store.set('style_pref', s.id);
 
@@ -1201,7 +1046,7 @@
             <div id="winner-banner" class="winner-banner"></div>
             <div id="summary-grid" class="summary-grid"></div>
             <div id="host-newgame-btn" style="display:none; margin-top:30px;">
-                <button class="btn btn-ja" onclick="$.post('/secret-hitler/reset_game')">START NEW GAME</button>
+                <button class="btn btn-ja" onclick="optimisticPost('reset_game')">START NEW GAME</button>
             </div>
         </div>`);
                 screen = $('#summary-screen');
@@ -1223,14 +1068,14 @@
 
                 let card = $(`
             <div class="summary-card" style="background-image:url('/static/img/${img}'); border-color:${color}">
-                <div class="summary-name">${p}</div>
+                <div class="summary-name">${escapedText(p)}</div>
             </div>
         `);
                 grid.append(card);
             });
 
             // 4. Host Controls
-            if (myName === data.host) $('#host-newgame-btn').show();
+            $('#host-newgame-btn').toggle(myName === data.host);
         }
 
         function showVoteBanner(data) {
@@ -1259,24 +1104,6 @@
             }, 2500);
         }
 
-        // --- ROBUST HEARTBEAT SYSTEM ---
-
-        var heartbeatTimer = null;
-
-        function markPlayerOnline(username) {
-            let safeName = username.replace(/[^a-zA-Z0-9]/g, '_');
-            let el = $(`#lobby-pcard-${safeName}, #game-pcard-${safeName}`);
-            el.removeClass('offline');
-            el.find('.disconnect-icon').hide();
-        }
-
-        function markPlayerOffline(username) {
-            let safeName = username.replace(/[^a-zA-Z0-9]/g, '_');
-            let el = $(`#lobby-pcard-${safeName}, #game-pcard-${safeName}`);
-            el.addClass('offline');
-            el.find('.disconnect-icon').show();
-        }
-
         function syncOnlineStatus(onlineList) {
             $('.player-card, .lobby-card').each(function () {
                 let card = $(this);
@@ -1290,69 +1117,6 @@
                 }
             });
         }
-
-        // Function to send a single heartbeat (lightweight server-side touch)
-        function sendHeartbeat() {
-            if (!myName || !currentRoomCode) return;
-
-            let hbUrl = currentRoomCode ? ('/secret-hitler/' + currentRoomCode + '/heartbeat') : '/secret-hitler/heartbeat';
-            $.post(hbUrl, { room_code: currentRoomCode }, function (res) {
-                if (res.room_closed) {
-                    showRoomBrowser();
-                    return;
-                }
-
-                // Fallback offline display if Pusher presence is not connected
-                if (res.offline && (!presenceChannel || !presenceChannel.subscribed)) {
-                    res.offline.forEach(p => markPlayerOffline(p));
-                }
-                if (res.state) {
-                    updateUI(res.state);
-                }
-            });
-        }
-
-        // Function to start the loop (30s lightweight keepalive - presence is instant via Pusher)
-        function startHeartbeatLoop() {
-            if (heartbeatTimer) return;
-            sendHeartbeat();
-            heartbeatTimer = setInterval(sendHeartbeat, 30000); // 30s keepalive
-        }
-
-        // Function to stop the loop
-        function stopHeartbeatLoop() {
-            if (heartbeatTimer) {
-                clearInterval(heartbeatTimer);
-                heartbeatTimer = null;
-            }
-        }
-
-        // 2. Handle Minimizing / Switching Apps (Mobile Fix)
-        document.addEventListener("visibilitychange", function () {
-            if (document.visibilityState === 'hidden') {
-                stopHeartbeatLoop();
-                if (currentRoomCode) {
-                    let data = new FormData();
-                    data.append('status', 'leaving');
-                    data.append('room_code', currentRoomCode);
-                    navigator.sendBeacon('/secret-hitler/heartbeat', data);
-                }
-            } else if (document.visibilityState === 'visible') {
-                if (currentRoomCode) {
-                    startHeartbeatLoop();
-                }
-            }
-        });
-
-        // 3. Handle Tab Closing (Desktop)
-        $(window).on('beforeunload', function () {
-            if (currentRoomCode) {
-                let data = new FormData();
-                data.append('status', 'leaving');
-                data.append('room_code', currentRoomCode);
-                navigator.sendBeacon('/secret-hitler/heartbeat', data);
-            }
-        });
 
         // Global Window Exports for inline HTML event handlers
         window.createRoom = createRoom;

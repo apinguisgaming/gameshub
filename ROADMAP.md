@@ -20,7 +20,7 @@ Start here when continuing the refactor. Check off work after verification and a
 - [x] Group cards under Multiplayer, Singleplayer and Musik & Tools. Preserve custom cards and responsive grids.
 - [x] Label local play and improve Song Guesser description contrast.
 - [ ] Verify desktop and phone layouts, login, hover, keyboard focus, long titles and each card destination in a browser.
-- [ ] Standardize online player counts using manifest limits.
+- [x] Generate standard online card badges from the manifest player limits. Keep local play labels and custom cards intact.
 - [ ] Revisit favorites, recent games, resume, active rooms, search and global room-code entry as the library grows.
 
 ## 3. Shared multiplayer engine
@@ -46,7 +46,7 @@ Every move, including a game-specific ability, goes through the engine. A game v
 - [x] Verify stale updates, missed deltas, HTTP 409 recovery, late responses, polling intervals and lobby visibility with simulated events.
 - [x] Move Song Guesser to shared versioned snapshots, presence, heartbeat and polling recovery.
 - [x] Move Geo Bingo to the shared client with member-specific HTTP views and version-only room notifications.
-- [ ] Migrate Secret Hitler after covering presence, timers, private views and custom events.
+- [x] Move Secret Hitler to the shared client for state, private views, presence, heartbeat, reconnects and cleanup. Derive announcements from committed room changes.
 - [ ] Consolidate Pusher subscriptions, presence, cleanup, heartbeat, reconnect, full refresh, delta handling and custom events.
 - [ ] Measure idle requests, background tabs, redundant writes and worker behavior before tuning intervals.
 - [ ] Share themed room browser, creation, settings, invitation, lobby, player list and spectator components.
@@ -63,7 +63,8 @@ For each migration, compare existing behavior and verify two clients, a spectato
 - [ ] Song Guesser. Separate the song library and verify playback with deployed audio and live Pusher.
 - [x] Geo Bingo. Share round persistence, expiration, private proofs, concurrent submissions, judging, chat and results. Restore the review camera on reconnect.
 - [ ] Geo Bingo. Verify two browsers with live Maps and Pusher, measure Maps requests and review geographical caching.
-- [ ] Secret Hitler last. Separate phases, role permissions, voting, legislation, executive powers and special events.
+- [x] Secret Hitler. Separate phases, role permissions, voting, legislation, executive powers and special events. Check simultaneous ballots and results.
+- [ ] Verify Secret Hitler on a live five-player room with presence, reconnects, simultaneous votes and a rematch.
 
 ## 6. Organization and developer workflow
 
@@ -87,6 +88,8 @@ For each migration, compare existing behavior and verify two clients, a spectato
 - [ ] UltraSong. Separate orders, uploads, downloads, guest access and library sync. Measure polling before changing it.
 
 ## Verification log
+
+- 2026-12-27 — Secret Hitler migration after checkpoint `09e2ddf`. 154 isolated Python tests passed with 12 warnings and 17 Node tests passed. Five- and ten-player Flask rooms covered concurrent votes, blind ballots, private hands, vetoes, executive powers, departures, team statistics and rematches. A separate local jsdom simulation exercised the actual game script and shared SDK with simulated HTTP replies, including a president reconnect and spectator view. Live five-player browser and production checks remain open.
 
 - 2026-12-27 — Installed the missing Pusher client and pytest in the local Flask interpreter. The shared browser client stays on polling if the server cannot initialize Pusher. Geo Bingo checks once per second while visible in fallback mode. Three live version events reached an isolated WebSocket test channel. 136 isolated Python tests passed with 12 warnings and 16 Node tests passed. A full two-player latency check on PythonAnywhere remains open.
 

@@ -1,7 +1,6 @@
 """Secret Hitler game engine logic and state machine."""
 import random
-from typing import Any, Dict, List, Optional, Tuple
-from engine.heartbeat import process_heartbeat, clear_player
+from typing import Any, Dict
 
 # --- BOARD POWERS CONFIGURATION ---
 # Slots are 0-indexed (Slot 1 on fascist board is index 0)
@@ -40,7 +39,7 @@ def get_initial_state() -> Dict[str, Any]:
         "previous_president": None,
         "previous_chancellor": None,
         "veto_declined": False,
-        "deck_reshuffled": False,
+        "reshuffles": 0,
         "logs": ["Spiel initialisiert."],
         "settings": {
             "log_book": True,
@@ -65,7 +64,7 @@ def _reshuffle_deck_if_needed(state: Dict[str, Any], min_cards: int) -> bool:
         state['deck'].extend(discard)
         state['discard_pile'] = []
         random.shuffle(state['deck'])
-        state['deck_reshuffled'] = True
+        state['reshuffles'] = state.get('reshuffles', 0) + 1
         return True
     return False
 
@@ -87,6 +86,7 @@ def setup_new_game(state: Dict[str, Any]) -> Dict[str, Any]:
         roles = ['Hitler'] + ['Fascist'] * fascist_count + ['Liberal'] * liberal_count
 
     random.shuffle(roles)
+    state['starting_count'] = count
     state['roles'] = {p: roles[i] for i, p in enumerate(players)}
 
     # Deck setup: 6 Liberal, 11 Fascist
@@ -114,7 +114,7 @@ def setup_new_game(state: Dict[str, Any]) -> Dict[str, Any]:
     state['fascist_board'] = 0
     state['game_over_msg'] = None
     state['veto_declined'] = False
-    state['deck_reshuffled'] = False
+    state['reshuffles'] = 0
 
     add_log(state, "Neues Spiel gestartet. Rollen wurden verteilt.")
     return state
@@ -159,13 +159,14 @@ def advance_president(state: Dict[str, Any]) -> Dict[str, Any]:
     state['chancellor_nominee'] = None
     state['legislative_step'] = None
     state['pending_action'] = None
+    state['action_payload'] = None
     state['veto_declined'] = False
     return state
 
 
 def perform_executive_action_check(state: Dict[str, Any]) -> bool:
     """Checks if the current fascist board triggers an executive power."""
-    player_count = len(state['players'])
+    player_count = state.get('starting_count', len(state['players']))
     slot_index = state['fascist_board'] - 1
 
     config = BOARD_CONFIGS.get(player_count, {})
@@ -186,27 +187,17 @@ def perform_executive_action_check(state: Dict[str, Any]) -> bool:
 
 def check_win_conditions(state: Dict[str, Any]) -> bool:
     """Checks for victory conditions (policy count or Hitler status)."""
-    msg = None
     if state['liberal_board'] >= 5:
-        msg = "LIBERALS WIN (5 Policies)"
+        winner, msg = 'Liberals', "LIBERALS WIN (5 Policies)"
     elif state['fascist_board'] >= 6:
-        msg = "FASCISTS WIN (6 Policies)"
-
-    # Check if Hitler was killed
-    hitler_alive = False
-    for p, r in state.get('roles', {}).items():
-        if r == 'Hitler' and p not in state.get('dead_players', []):
-            hitler_alive = True
-
-    if not hitler_alive and state.get('status') == 'playing':
-        msg = "LIBERALS WIN (Hitler Executed)"
-
-    if msg:
-        state['game_over_msg'] = msg
-        state['status'] = 'game_over'
-        add_log(state, msg)
-        return True
-    return False
+        winner, msg = 'Fascists', "FASCISTS WIN (6 Policies)"
+    elif any(state['roles'].get(p) == 'Hitler' for p in state['dead_players']):
+        winner, msg = 'Liberals', "LIBERALS WIN (Hitler Executed)"
+    else:
+        return False
+    state.update(status='game_over', winner=winner, game_over_msg=msg)
+    add_log(state, msg)
+    return True
 
 
 def perform_chaos_enactment(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -253,7 +244,7 @@ def process_vote_outcome(state: Dict[str, Any]) -> Dict[str, Any]:
         "nein": nein,
         "details": vote_details
     }
-    state['vote_notification'] = state['last_vote_result']
+    state['elections'] = state.get('elections', 0) + 1
 
     result_str = "ANGENOMMEN" if passed else "ABGELEHNT"
     add_log(state, f"Wahl {result_str} (Ja: {ja}, Nein: {nein}).")
@@ -261,6 +252,7 @@ def process_vote_outcome(state: Dict[str, Any]) -> Dict[str, Any]:
     if passed:
         chancellor = state['chancellor_nominee']
         if state['fascist_board'] >= 3 and state.get('roles', {}).get(chancellor) == 'Hitler':
+            state['winner'] = 'Fascists'
             state['game_over_msg'] = "FASCISTS WIN (Hitler Elected Chancellor)"
             state['status'] = 'game_over'
             add_log(state, state['game_over_msg'])
@@ -300,7 +292,11 @@ def get_full_state(state: Dict[str, Any]) -> Dict[str, Any]:
         'phase': state['phase'],
         'president': state['players'][state['president_index']] if state.get('players') else "",
         'chancellor': state.get('chancellor_nominee'),
-        'votes': state.get('votes', {}),
+        'votes': {name: True for name in state.get('votes', {})} if state['phase'] == 'voting' else {},
+        'round_id': state.get('round_id'),
+        'elections': state.get('elections', 0),
+        'reshuffles': state.get('reshuffles', 0),
+        'last_enacted': state.get('last_enacted'),
         'last_result': state.get('last_vote_result'),
         'liberal_board': state.get('liberal_board', 0),
         'fascist_board': state.get('fascist_board', 0),
@@ -323,6 +319,8 @@ def get_full_state(state: Dict[str, Any]) -> Dict[str, Any]:
         'room_code': state.get('room_code')
     }
 
+    if state.get('settings', {}).get('reveal_on_death'):
+        data['revealed_roles'] = {p: state['roles'][p] for p in state['dead_players'] if p in state['roles']}
     if state.get('status') == 'game_over':
         data['all_roles'] = state.get('roles', {})
 
@@ -350,89 +348,77 @@ def get_available_avatar(state: Dict[str, Any]) -> str:
     return "avatar_1"
 
 
-def validate_game_integrity(state: Dict[str, Any]) -> Dict[str, Any]:
-    """Performs integrity checks, host reassignment, and zombie room cleanup."""
-    players = state.setdefault('players', [])
-
-    if not players:
-        state['host'] = None
-    elif state.get('host') is None or state['host'] not in players:
-        state['host'] = players[0]
-
-    is_empty = len(players) == 0
-    is_zombie = state.get('status') != 'lobby' and len(players) < 2
-
-    if is_empty or is_zombie:
-        reset_values = {
-            'status': 'lobby',
-            'phase': 'nominating',
-            'roles': {},
-            'votes': {},
-            'last_vote_result': None,
-            'president_index': 0,
-            'chancellor_nominee': None,
-            'election_tracker': 0,
-            'liberal_board': 0,
-            'fascist_board': 0,
-            'deck': [],
-            'discard_pile': [],
-            'hand': [],
-            'dead_players': [],
-            'pending_action': None,
-            'action_payload': None,
-            'legislative_step': None,
-            'spectators': [],
-            'return_president_index': None,
-            'veto_declined': False,
-        }
-        state.update(reset_values)
-        if is_empty:
-            state['logs'] = ["Spiel initialisiert."]
-        else:
-            state.setdefault('logs', []).append("Spiel wegen Spielermangel zurückgesetzt.")
-
-    if players and state.get('president_index', 0) >= len(players):
-        state['president_index'] = 0
-
-    active_users = set(players)
-    if 'spectators' in state:
-        state['spectators'] = [s for s in state['spectators'] if s not in active_users]
-        active_users.update(state['spectators'])
-
-    for dict_key in ('player_uuids', 'card_styles', 'avatars'):
-        if dict_key in state:
-            state[dict_key] = {k: v for k, v in state[dict_key].items() if k in active_users}
-
-    return state
+def turn_key(state):
+    players = state['players']
+    president = players[state['president_index']] if players and state['status'] == 'playing' else None
+    return (state['status'], state['phase'], president, state['legislative_step'],
+            state['pending_action'], state['action_payload'] is not None)
 
 
-def handle_heartbeat(
-    state: Dict[str, Any],
-    room_code: str,
-    player_name: str,
-    force_offline: bool = False
-) -> Tuple[Dict[str, Any], List[str], List[str]]:
-    """Tracks heartbeat and removes timed-out players for a specific room."""
-    hb_result = process_heartbeat(
-        game_id='secret',
-        room_code=room_code,
-        username=player_name,
-        force_offline=force_offline,
-        kick_threshold=300.0,
-        offline_threshold=45.0
-    )
+def private_hand(state, name):
+    if state.get('status') != 'playing' or state.get('phase') != 'legislative':
+        return []
+    step = state.get('legislative_step')
+    president = state['players'][state['president_index']]
+    if ((step == 'president_session' and name == president)
+            or (step == 'chancellor_session' and name == state.get('chancellor_nominee'))):
+        return state.get('hand', [])
+    return []
 
-    kicked = hb_result.kicked_players
-    for p in kicked:
-        if p in state.get('players', []):
-            state['players'].remove(p)
-        if p in state.get('spectators', []):
-            state['spectators'].remove(p)
-        for key in ('roles', 'votes', 'avatars', 'card_styles', 'player_uuids'):
-            if p in state.get(key, {}):
-                del state[key][p]
 
-    if kicked:
-        state = validate_game_integrity(state)
+def private_action(state, name):
+    if (state.get('status') == 'playing' and state.get('phase') == 'executive_action'
+            and state['players'][state['president_index']] == name):
+        return {'action': state['pending_action'], 'payload': state.get('action_payload')}
+    return {'action': None, 'payload': None}
 
-    return state, hb_result.offline_players, kicked
+
+def player_view(state, name):
+    view = get_full_state(state)
+    hand = private_hand(state, name)
+    if hand:
+        view['my_hand'] = hand
+    action = private_action(state, name)
+    if action['payload'] is not None:
+        view['my_action'] = action['payload']
+    return view
+
+
+def reset_room(state):
+    fresh = get_initial_state()
+    for key in ('players', 'spectators', 'host', 'settings', 'avatars', 'card_styles', 'player_uuids', 'room_code'):
+        if key in state:
+            fresh[key] = state[key]
+    state.clear()
+    state.update(fresh)
+
+
+def after_departure(state, name, previous):
+    """Preserve seat order and resolve an interrupted government without leaking its hand."""
+    players = state['players']
+    old_president = previous[state['president_index']]
+    lost_leader = state['roles'].get(name) == 'Hitler'
+    for key in ('roles', 'votes', 'avatars', 'card_styles', 'player_uuids'):
+        state[key].pop(name, None)
+    living = [p for p in players if p not in state['dead_players']]
+    if state['status'] == 'playing' and (lost_leader or len(living) < 2):
+        # Leaving or being kicked is not an execution and cannot award a win.
+        reset_room(state)
+        return
+    if old_president in players:
+        state['president_index'] = players.index(old_president)
+    else:
+        state['president_index'] = (previous.index(name) - 1) % len(players) if players else 0
+    if state['status'] != 'playing':
+        return
+    resume = state.get('return_president_index')
+    if resume is not None:
+        seat = previous[resume]
+        state['return_president_index'] = players.index(seat) if seat in players else (resume - 1) % len(players)
+    if old_president == name or (state['phase'] in ('legislative', 'voting') and state['chancellor_nominee'] == name):
+        state['discard_pile'].extend(state['hand'])
+        state['hand'] = []
+        state['votes'] = {}
+        advance_president(state)
+    elif state['phase'] == 'voting' and all(p in state['votes'] or p in state['dead_players'] for p in players):
+        process_vote_outcome(state)

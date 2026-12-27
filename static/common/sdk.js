@@ -242,6 +242,7 @@
                             const response = await GameHub.auth.fetch(`${prefix}/${roomCode}/state`, {
                                 cache: 'no-store', ...requestOptions()
                             });
+                            if (response.status === 404 && watcher === session) options.onRoomClosed?.();
                             if (!response.ok) return;
                             const state = await response.json();
                             accept(state);

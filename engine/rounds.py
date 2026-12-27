@@ -1,6 +1,7 @@
 """Shared versioned rooms for games with simultaneous submissions."""
 import time
 from copy import deepcopy
+from uuid import uuid4
 
 from flask import jsonify
 
@@ -14,7 +15,11 @@ from storage.base import OptimisticLockError
 
 class RoundBlueprint(MultiplayerBlueprint):
     def __init__(self, *, result_records, player_view=None, spectate_when_full=False,
-                 after_departure=None, deadline_due=None, expire_phase=None, **kwargs):
+                 after_departure=None, deadline_due=None, expire_phase=None,
+                 finish_status='finished', turn_key=None, on_member=None, **kwargs):
+        self.finish_status = finish_status
+        self.turn_key = turn_key
+        self.on_member = on_member
         self.result_records = result_records
         self.player_view = player_view
         self.spectate_when_full = spectate_when_full
@@ -41,7 +46,7 @@ class RoundBlueprint(MultiplayerBlueprint):
     def _change(self, code, operation, *, return_view=False, membership=False):
         """Retry pure mutations against fresh state, never across round boundaries."""
         db = get_storage()
-        for attempt in range(5):
+        for attempt in range(max(5, self.max_players)):
             snapshot = db.load_versioned_lobby(self.game_id, code)
             if not snapshot:
                 return jsonify(error="Raum nicht gefunden"), 404
@@ -62,7 +67,11 @@ class RoundBlueprint(MultiplayerBlueprint):
                         db.delete_lobby(self.game_id, code, expected_version=version)
                         return jsonify(reply)
                     stats = None
-                    if state['status'] == 'finished' and not state.get('stats_recorded'):
+                    # Parallel votes share a token. Rotate it when the eligible action changes.
+                    if self.turn_key and self.turn_key(before) != self.turn_key(state):
+                        state['round_id'] = uuid4().hex
+                    if (state['status'] == self.finish_status and before['status'] != self.finish_status
+                            and not state.get('stats_recorded')):
                         stats = self.result_records(state)
                         state['stats_recorded'] = True
                     host = db.get_user_by_username(state['host']) if state['host'] != before['host'] else None
@@ -76,7 +85,7 @@ class RoundBlueprint(MultiplayerBlueprint):
                 version += 1
                 broadcast_state_update(self.game_id, code, state, safe_state=public, save_to_storage=False)
             if return_view:
-                return jsonify(self._view(state, version))
+                return jsonify({**self._view(state, version), **reply})
             if not membership:
                 reply['state'] = self._view(state, version)
             return jsonify(reply)
@@ -98,11 +107,13 @@ class RoundBlueprint(MultiplayerBlueprint):
 
         return self._change(room_code.upper().strip(), apply)
 
-    def _join(self, room_code, user):
+    def _join(self, room_code, user, data):
         name = user['username']
 
         def join(state):
             if name not in state['players'] and name not in state['spectators']:
+                if str(data.get('rejoin_only')).lower() == 'true':
+                    return jsonify(error='silent_fail')
                 full = len(state['players']) >= self.max_players
                 if state['status'] != 'lobby' or (full and self.spectate_when_full):
                     add_spectator(state, name)
@@ -110,13 +121,14 @@ class RoundBlueprint(MultiplayerBlueprint):
                     return jsonify(error="Dieser Raum ist bereits voll."), 400
                 else:
                     state['players'].append(name)
-                    state['scores'][name] = 0
+                    if 'scores' in state:
+                        state['scores'][name] = 0
                     if state['host'] not in state['players']:
                         state['host'] = name
-            return {}
+            return self.on_member(state, user, data) if self.on_member else {}
 
         response = self._change(room_code, join, return_view=True, membership=True)
-        if getattr(response, 'status_code', None) == 200:
+        if getattr(response, 'status_code', None) == 200 and not response.get_json().get('error'):
             get_storage().upsert_heartbeat(self.game_id, room_code, name, time.time())
         return response
 
@@ -124,7 +136,7 @@ class RoundBlueprint(MultiplayerBlueprint):
         previous = state['players']
         for key in ('players', 'spectators'):
             state[key] = [p for p in state[key] if p != name]
-        state['scores'].pop(name, None)
+        state.get('scores', {}).pop(name, None)
         if state['host'] == name:
             state['host'] = next(iter(state['players'] or state['spectators']), None)
         if self.after_departure and name in previous:

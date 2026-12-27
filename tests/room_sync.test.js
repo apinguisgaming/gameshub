@@ -231,7 +231,8 @@ function createEnv({ pusherEnabled = true, initialState = makeSnapshot(1) } = {}
         if (url.endsWith('/state') && method === 'GET') {
             const next = stateQueue.length > 0 ? stateQueue.shift() : currentServerState;
             if (next instanceof Error) throw next;
-            return jsonResponse(await next);
+            const state = await next;
+            return state === null ? jsonResponse({ error: 'Room closed' }, 404) : jsonResponse(state);
         }
         if (url.endsWith('/join') && method === 'POST') {
             return jsonResponse({ ok: true, state: currentServerState });
@@ -608,6 +609,26 @@ test('leaveRoom stops heartbeat, polling, Pusher subscription, and cleans up lis
     assert.equal(env.heartbeatCalls().length, heartbeatAfterLeave);
 });
 
+
+test('a removed player exits on refresh, but a stale 404 cannot close another session', async () => {
+    const env = createEnv();
+    let exits = 0;
+    const mp = env.GameHub.multiplayer('secret_hitler', {
+        playerView: true, onRoomClosed: () => { exits++; mp.stopWatching(); }
+    });
+    let resolve;
+    env.queueState(new Promise(done => { resolve = done; }));
+    const loading = mp.watchRoom('OLD1', () => {});
+    await mp.watchRoom('ABCD', () => {});
+    resolve(null);
+    await loading;
+    assert.equal(exits, 0);
+    env.queueState(null);
+    env.getChannel('secret_hitler-ABCD').emit('state-update', { _room_version: 2 });
+    await env.clock.flush();
+    assert.equal(exits, 1);
+    assert.equal(env.clock.timerCount(), 0);
+});
 
 test('a configured browser key cannot suppress fallback when the publisher is missing', async () => {
     const env = createEnv();
